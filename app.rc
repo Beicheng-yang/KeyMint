@@ -1,0 +1,44 @@
+1 ICON "app.ico"
+1 24 "app.manifest"
+#include <windows.h>
+#pragma code_page(65001)
+1 VERSIONINFO
+FILEVERSION 1,2,1,0
+PRODUCTVERSION 1,2,1,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404B0"
+    BEGIN
+      VALUE "CompanyName", "yangyang"
+      VALUE "FileDescription", "灵键（KeyMint）桌面效率工具"
+      VALUE "FileVersion", "1.2.1.0"
+      VALUE "InternalName", "KeyMint"
+      VALUE "LegalCopyright", "Copyright (C) yangyang"
+      VALUE "OriginalFilename", "KeyMint-1.2.1.exe"
+      VALUE "ProductName", "灵键（KeyMint）"
+      VALUE "ProductVersion", "1.2.1"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0804, 1200
+  END
+END
+21 DIALOGEX 0, 0, 354, 234
+STYLE DS_SETFONT | WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN
+EXSTYLE WS_EX_TOOLWINDOW
+CAPTION "灵键（KeyMint）"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+  CONTROL "关闭", IDCANCEL, "Button", BS_OWNERDRAW | WS_TABSTOP, 292, 4, 22, 18
+  CONTROL "编辑", 204, "Button", BS_OWNERDRAW | WS_TABSTOP, 172, 30, 48, 18
+  CONTROL "置顶", 205, "Button", BS_OWNERDRAW | WS_TABSTOP, 300, 30, 22, 18
+  CONTROL "", 202, "Edit", ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_READONLY | ES_NOHIDESEL | WS_TABSTOP, 172, 55, 160, 132
+  CONTROL "复制全文", 203, "Button", BS_OWNERDRAW | WS_TABSTOP, 172, 200, 160, 24
+END

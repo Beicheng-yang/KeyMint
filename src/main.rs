@@ -1,0 +1,84 @@
+#![cfg(any(windows, test))]
+#![windows_subsystem = "windows"]
+#[cfg(windows)]
+mod app;
+#[cfg(any(windows, test))]
+#[path = "app/scheduler_xml.rs"]
+mod scheduler_xml;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/clipboard/mod.rs"]
+mod clipboard;
+mod core;
+#[path = "tools/ocr/prepare.rs"]
+mod ocr_prepare;
+#[cfg(windows)]
+mod panel;
+mod panel_layout;
+mod search;
+#[cfg(windows)]
+mod settings;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/capture/save_name.rs"]
+mod capture_save_name;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/capture/scroll/stitch.rs"]
+mod scroll_stitch_test;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/capture/shortcuts.rs"]
+mod capture_shortcuts;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/ocr/copy_selection.rs"]
+mod ocr_copy_selection;
+#[cfg(windows)]
+mod tools;
+#[cfg(windows)]
+mod ui;
+#[path = "ui/shape.rs"]
+mod shape;
+#[path = "ui/stroke.rs"]
+mod stroke;
+#[cfg(all(test, not(windows)))]
+#[path = "ui/icon_cache.rs"]
+mod icon_cache_test;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/record/session.rs"]
+mod record_session_test;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/record/capture.rs"]
+mod record_capture_test;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/record/gif.rs"]
+mod record_gif_test;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/record/mp4.rs"]
+mod record_mp4_test;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/record/audio.rs"]
+mod record_audio_test;
+
+#[cfg(windows)]
+fn main() {
+    use core::win::*;
+    unsafe {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let result = match args.as_slice() {
+            [arg] if arg == app::scheduler::ARG => app::scheduler::launch_scheduled(),
+            [arg, pid, nonce] if arg == app::handoff::ARG => {
+                pid.to_str().and_then(|value| value.parse().ok()).zip(nonce.to_str())
+                    .ok_or_else(|| "无效的管理员交接参数。".into())
+                    .and_then(|(parent, nonce)| app::handoff::Arrival::connect(parent, nonce))
+                    .and_then(|arrival| app::tray::resident(Some(arrival), false))
+            }
+            [arg] if arg == settings::startup::NORMAL_ARG => app::tray::resident(None, true),
+            _ => app::tray::resident(None, false),
+        };
+        if let Err(e) = result {
+            MessageBoxW(
+                null_mut(),
+                wide(&e).as_ptr(),
+                wide(TITLE).as_ptr(),
+                MB_ICONERROR,
+            );
+        }
+    }
+}
