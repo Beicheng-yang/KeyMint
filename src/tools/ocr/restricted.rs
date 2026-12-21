@@ -44,20 +44,17 @@ unsafe fn medium_token() -> Result<Handle> {
         Attributes: 0,
     };
     let mut raw = null_mut();
-    let user = security::sid(original.0)?;
-    let write = SID_AND_ATTRIBUTES {
-        Sid: user.as_ptr().cast_mut().cast(),
-        Attributes: 0,
-    };
+    // A write-restricted SID list blocks the child from initializing
+    // WinSta0\Default and conhost, failing with 0xC0000142 on Windows 10.
     if CreateRestrictedToken(
         original.0,
-        DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED,
+        DISABLE_MAX_PRIVILEGE,
         1,
         &admin,
         0,
         null(),
-        1,
-        &write,
+        0,
+        null(),
         &mut raw,
     ) == 0
     {
@@ -145,6 +142,7 @@ pub(super) fn run(executable: &Path, work: &Path, args: &[&str]) -> Result<(u32,
         }
         let mut info: STARTUPINFOEXW = zeroed();
         info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        // A null lpDesktop inherits the current interactive desktop.
         info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         info.StartupInfo.hStdInput = stdin.0;
         info.StartupInfo.hStdOutput = write.0;
@@ -160,9 +158,8 @@ pub(super) fn run(executable: &Path, work: &Path, args: &[&str]) -> Result<(u32,
                 null(),
                 null(),
                 1,
-                // Use the supplied pipes without initializing a hidden console
-                // for the write-restricted token.
-                DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT,
+                // Keep the console hidden while the child writes to the supplied pipes.
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
                 null(),
                 work.as_ptr(),
                 &info.StartupInfo,
