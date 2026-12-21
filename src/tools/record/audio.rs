@@ -702,9 +702,7 @@ pub mod win_audio {
         }
     }
 
-    pub struct AudioThread {
-        handle: Option<JoinHandle<()>>,
-    }
+    pub struct AudioThread;
 
     impl AudioThread {
         pub fn spawn(
@@ -714,9 +712,9 @@ pub mod win_audio {
             control: Arc<CaptureControl>,
             muted: Arc<std::sync::atomic::AtomicBool>,
             mux: Arc<Mp4MuxQueue>,
-        ) -> Result<Self> {
+        ) -> Result<JoinHandle<()>> {
             let tray_addr = tray as usize;
-            let handle = thread::Builder::new()
+            thread::Builder::new()
                 .name("keymint-rec-audio".into())
                 .spawn(move || unsafe {
                     struct CloseAudio(Arc<Mp4MuxQueue>);
@@ -888,16 +886,7 @@ pub mod win_audio {
                         thread::sleep(Duration::from_millis(8));
                     }
                 })
-                .map_err(|e| e.to_string())?;
-            Ok(Self {
-                handle: Some(handle),
-            })
-        }
-
-        pub fn join(&mut self) {
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
+                .map_err(|e| e.to_string())
         }
     }
 }

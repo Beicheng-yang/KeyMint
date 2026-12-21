@@ -20,8 +20,9 @@ use crate::{
 };
 use audio::win_audio::{probe_devices, AudioThread, Mp4Item, Mp4MuxQueue};
 use capture::{
+    join_capture,
     win_capture::{CaptureThread, FrameSink},
-    BoundedFrameQueue, CaptureControl,
+    BoundedFrameQueue, CaptureControl, StartedRecording, StartupGuard,
 };
 use gif::{bounded_gif_size, GifStream};
 use mp4::win_mp4::Mp4Writer;
@@ -75,30 +76,30 @@ struct EncodedOutcome {
     note: Option<String>,
 }
 
-enum QueueHandle {
-    Gif(Arc<BoundedFrameQueue>),
-    Mp4(Arc<Mp4MuxQueue>),
+struct WorkerBundle {
+    capture: JoinHandle<Result<()>>,
+    audio: Option<JoinHandle<()>>,
+    encoder: Option<JoinHandle<()>>,
+    result: Arc<Mutex<Option<Result<Option<EncodedOutcome>>>>>,
+    control: Arc<CaptureControl>,
+    queue: FrameSink,
 }
 
-impl QueueHandle {
-    fn close_all(&self) {
-        match self {
-            Self::Gif(q) => q.close(),
-            Self::Mp4(q) => {
-                q.close_video();
-                q.close_audio();
-            }
+struct StopHotkey(HWND);
+
+impl Drop for StopHotkey {
+    fn drop(&mut self) {
+        unsafe {
+            UnregisterHotKey(self.0, STOP_HOTKEY_ID);
         }
     }
 }
 
-struct WorkerBundle {
-    capture: CaptureThread,
-    audio: Option<AudioThread>,
-    encoder: Option<JoinHandle<()>>,
-    result: Arc<Mutex<Option<Result<Option<EncodedOutcome>>>>>,
-    control: Arc<CaptureControl>,
-    queue: QueueHandle,
+#[derive(Default)]
+struct RecordingUi {
+    frame: Option<OuterFrame>,
+    bar: Option<MiniBar>,
+    stop_hotkey: Option<StopHotkey>,
 }
 
 enum ActiveState {
@@ -116,7 +117,7 @@ enum ActiveState {
         frame: Option<OuterFrame>,
         bar: Option<MiniBar>,
         muted: Arc<AtomicBool>,
-        stop_hotkey: bool,
+        _stop_hotkey: Option<StopHotkey>,
         workers: WorkerBundle,
     },
     Finalizing {
@@ -268,7 +269,7 @@ impl Controller {
     }
 
     pub unsafe fn stop(&mut self, tray: HWND) -> Result<()> {
-        self.cleanup_timer_and_hotkey(tray);
+        KillTimer(tray, RECORD_TIMER);
         let prev = self.active.take();
         if let Some(ActiveState::Running { opts, workers, .. }) = prev {
             workers.control.signal_stop(false);
@@ -278,15 +279,15 @@ impl Controller {
     }
 
     pub unsafe fn cancel(&mut self, tray: HWND) -> Result<()> {
-        self.cleanup_timer_and_hotkey(tray);
+        KillTimer(tray, RECORD_TIMER);
         match self.active.take() {
             Some(ActiveState::Running { mut workers, .. })
             | Some(ActiveState::Finalizing { mut workers, .. }) => {
                 workers.control.signal_stop(true);
                 workers.queue.close_all();
-                let _ = workers.capture.join();
-                if let Some(mut a) = workers.audio.take() {
-                    a.join();
+                let _ = join_capture(workers.capture);
+                if let Some(a) = workers.audio.take() {
+                    let _ = a.join();
                 }
                 if let Some(enc) = workers.encoder.take() {
                     let _ = enc.join();
@@ -315,6 +316,7 @@ impl Controller {
                         let frame = frame.take();
                         let _ = window;
                         self.active.take();
+                        KillTimer(tray, RECORD_TIMER);
                         DwmFlush();
                         self.begin_running(tray, opts, frame)?;
                     } else {
@@ -391,7 +393,7 @@ impl Controller {
     }
 
     unsafe fn finish_session(&mut self, tray: HWND) -> Result<()> {
-        self.cleanup_timer_and_hotkey(tray);
+        KillTimer(tray, RECORD_TIMER);
         let (opts, mut workers) = match self.active.take() {
             Some(ActiveState::Running { opts, workers, .. })
             | Some(ActiveState::Finalizing { opts, workers }) => (opts, workers),
@@ -399,9 +401,9 @@ impl Controller {
         };
         workers.control.signal_stop(false);
         workers.queue.close_all();
-        let cap_res = workers.capture.join();
-        if let Some(mut a) = workers.audio.take() {
-            a.join();
+        let cap_res = join_capture(workers.capture);
+        if let Some(a) = workers.audio.take() {
+            let _ = a.join();
         }
         if let Some(enc) = workers.encoder.take() {
             let _ = enc.join();
@@ -477,14 +479,30 @@ impl Controller {
         let res_enc = result.clone();
         let tray_addr = tray as usize;
 
-        let (sink, queue_handle, encoder, audio_thread) = match opts.format {
-            RecordFormat::Gif => {
-                let queue = Arc::new(BoundedFrameQueue::new(4, (out_w * out_h * 4) as usize));
+        let frame_bytes = (out_w * out_h * 4) as usize;
+        let sink = match opts.format {
+            RecordFormat::Gif => FrameSink::Gif(Arc::new(BoundedFrameQueue::new(4, frame_bytes))),
+            RecordFormat::Mp4 => FrameSink::Mp4(Arc::new(Mp4MuxQueue::new(frame_bytes, has_audio))),
+        };
+        // Wait for the whole startup to succeed before producing frames.
+        control.set_paused(true);
+        let mut startup = StartupGuard::new(
+            sink.clone(),
+            FrameSink::close_all,
+            control.clone(),
+            RecordingUi {
+                frame,
+                ..RecordingUi::default()
+            },
+        );
+
+        match &sink {
+            FrameSink::Gif(queue) => {
                 let q_enc = queue.clone();
                 let (final_path, temp_path) = next_output_paths(&dir, "gif");
                 let mut stream =
                     GifStream::create(temp_path, final_path, out_w as u16, out_h as u16)?;
-                let enc = thread::Builder::new()
+                let encoder = thread::Builder::new()
                     .name("keymint-rec-gif".into())
                     .spawn(move || {
                         let outcome = (|| -> Result<Option<EncodedOutcome>> {
@@ -529,16 +547,15 @@ impl Controller {
                         }
                     })
                     .map_err(|e| e.to_string())?;
-                (FrameSink::Gif(queue.clone()), QueueHandle::Gif(queue), enc, None)
+                startup.encoder = Some(encoder);
             }
-            RecordFormat::Mp4 => {
-                let mux = Arc::new(Mp4MuxQueue::new((out_w * out_h * 4) as usize, has_audio));
+            FrameSink::Mp4(mux) => {
                 let mux_enc = mux.clone();
                 let (final_path, temp_path) = next_output_paths(&dir, "mp4");
                 let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(0);
                 let fps = opts.fps;
                 let quality = opts.quality;
-                let handle = thread::Builder::new()
+                let encoder = thread::Builder::new()
                     .name("keymint-rec-mp4".into())
                     .spawn(move || unsafe {
                         let mut writer = match Mp4Writer::open(
@@ -604,34 +621,26 @@ impl Controller {
                         }
                     })
                     .map_err(|e| e.to_string())?;
+                startup.encoder = Some(encoder);
                 match ready_rx.recv() {
                     Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        let _ = handle.join();
-                        return Err(err);
-                    }
-                    Err(_) => {
-                        let _ = handle.join();
-                        return Err("MP4 编码线程启动失败。".into());
-                    }
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => return Err("MP4 编码线程启动失败。".into()),
                 }
-                let audio = if has_audio {
-                    Some(AudioThread::spawn(
+                if has_audio {
+                    startup.audio = Some(AudioThread::spawn(
                         tray,
                         opts.audio,
                         timeline.clone(),
                         control.clone(),
                         muted.clone(),
                         mux.clone(),
-                    )?)
-                } else {
-                    None
-                };
-                (FrameSink::Mp4(mux.clone()), QueueHandle::Mp4(mux), handle, audio)
+                    )?);
+                }
             }
-        };
+        }
 
-        let capture = CaptureThread::spawn(
+        startup.capture = Some(CaptureThread::spawn(
             opts.rect,
             out_w,
             out_h,
@@ -640,40 +649,45 @@ impl Controller {
             timeline.clone(),
             control.clone(),
             sink,
-        )?;
+        )?);
 
-        let bar = MiniBar::open(tray, opts.rect, opts.format, opts.fps, has_audio)?;
-        let stop_hotkey =
-            RegisterHotKey(tray, STOP_HOTKEY_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F9 as u32)
-                != 0;
+        let ui = startup.ui.as_mut().unwrap();
+        ui.bar = MiniBar::open(tray, opts.rect, opts.format, opts.fps, has_audio)?;
+        if RegisterHotKey(tray, STOP_HOTKEY_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F9 as u32)
+            != 0
+        {
+            ui.stop_hotkey = Some(StopHotkey(tray));
+        }
+        if SetTimer(tray, RECORD_TIMER, 150, None) == 0 {
+            return Err("无法启动录屏计时器。".into());
+        }
+        let StartedRecording {
+            capture,
+            audio,
+            encoder,
+            control,
+            queue,
+            ui,
+        } = startup.disarm();
         let workers = WorkerBundle {
             capture,
-            audio: audio_thread,
+            audio,
             encoder: Some(encoder),
             result,
-            control,
-            queue: queue_handle,
+            control: control.clone(),
+            queue,
         };
         self.active = Some(ActiveState::Running {
             opts,
             timeline,
-            frame,
-            bar,
+            frame: ui.frame,
+            bar: ui.bar,
             muted,
-            stop_hotkey,
+            _stop_hotkey: ui.stop_hotkey,
             workers,
         });
-        SetTimer(tray, RECORD_TIMER, 150, None);
+        control.set_paused(false);
         Ok(())
-    }
-
-    unsafe fn cleanup_timer_and_hotkey(&mut self, tray: HWND) {
-        if !tray.is_null() {
-            KillTimer(tray, RECORD_TIMER);
-        }
-        if let Some(ActiveState::Running { stop_hotkey: true, .. }) = self.active.as_ref() {
-            UnregisterHotKey(tray, STOP_HOTKEY_ID);
-        }
     }
 
     pub unsafe fn handle_hotkey(&mut self, tray: HWND, id: i32) -> bool {

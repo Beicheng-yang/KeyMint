@@ -5,12 +5,10 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Condvar, Mutex,
+        Arc, Condvar, Mutex,
     },
+    thread::JoinHandle,
 };
-
-#[cfg(windows)]
-use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct CapturedFrame {
@@ -287,6 +285,83 @@ impl CaptureControl {
     }
 }
 
+pub(super) struct StartedRecording<Q, U> {
+    pub capture: JoinHandle<Result<(), String>>,
+    pub audio: Option<JoinHandle<()>>,
+    pub encoder: JoinHandle<()>,
+    pub control: Arc<CaptureControl>,
+    pub queue: Q,
+    pub ui: U,
+}
+
+pub(super) struct StartupGuard<Q, U> {
+    queue: Option<Q>,
+    close_queue: fn(&Q),
+    control: Arc<CaptureControl>,
+    pub capture: Option<JoinHandle<Result<(), String>>>,
+    pub audio: Option<JoinHandle<()>>,
+    pub encoder: Option<JoinHandle<()>>,
+    pub ui: Option<U>,
+}
+
+impl<Q, U> StartupGuard<Q, U> {
+    pub fn new(queue: Q, close_queue: fn(&Q), control: Arc<CaptureControl>, ui: U) -> Self {
+        Self {
+            queue: Some(queue),
+            close_queue,
+            control,
+            capture: None,
+            audio: None,
+            encoder: None,
+            ui: Some(ui),
+        }
+    }
+
+    pub fn disarm(mut self) -> StartedRecording<Q, U> {
+        StartedRecording {
+            capture: self.capture.take().expect("capture started"),
+            audio: self.audio.take(),
+            encoder: self.encoder.take().expect("encoder started"),
+            control: self.control.clone(),
+            ui: self.ui.take().expect("startup UI"),
+            queue: self.queue.take().expect("startup queue"),
+        }
+    }
+}
+
+impl<Q, U> Drop for StartupGuard<Q, U> {
+    fn drop(&mut self) {
+        let Some(queue) = self.queue.take() else {
+            return;
+        };
+        self.control.signal_stop(true);
+        (self.close_queue)(&queue);
+        drop(queue);
+        if let Some(capture) = self.capture.take() {
+            if let Err(error) = join_capture(capture) {
+                eprintln!("{error}");
+            }
+        }
+        if let Some(audio) = self.audio.take() {
+            if audio.join().is_err() {
+                eprintln!("录屏音频线程异常退出。");
+            }
+        }
+        if let Some(encoder) = self.encoder.take() {
+            if encoder.join().is_err() {
+                eprintln!("录屏编码线程异常退出。");
+            }
+        }
+        drop(self.ui.take());
+    }
+}
+
+pub(super) fn join_capture(handle: JoinHandle<Result<(), String>>) -> Result<(), String> {
+    handle
+        .join()
+        .unwrap_or_else(|_| Err("录屏抓帧线程异常退出。".into()))
+}
+
 #[cfg(windows)]
 pub mod win_capture {
     use super::*;
@@ -513,11 +588,16 @@ pub mod win_capture {
                 Self::Mp4(q) => q.close_video(),
             }
         }
+
+        pub fn close_all(&self) {
+            self.close();
+            if let Self::Mp4(q) = self {
+                q.close_audio();
+            }
+        }
     }
 
-    pub struct CaptureThread {
-        handle: Option<JoinHandle<Result<()>>>,
-    }
+    pub struct CaptureThread;
 
     impl CaptureThread {
         pub fn spawn(
@@ -529,7 +609,8 @@ pub mod win_capture {
             timeline: Arc<Mutex<Timeline>>,
             control: Arc<CaptureControl>,
             sink: FrameSink,
-        ) -> Result<Self> {
+        ) -> Result<JoinHandle<Result<()>>> {
+            let (ready_tx, ready_rx) = mpsc::sync_channel(0);
             let handle = thread::Builder::new()
                 .name("keymint-rec-capture".into())
                 .spawn(move || unsafe {
@@ -539,8 +620,6 @@ pub mod win_capture {
                             self.0.close();
                         }
                     }
-                    let _close_sink = CloseSink(sink.clone());
-
                     let cap_w = (sel.w & !1).max(2);
                     let cap_h = (sel.h & !1).max(2);
                     let mut surf = Surface::new(cap_w, cap_h)?;
@@ -564,6 +643,10 @@ pub mod win_capture {
                         None
                     };
 
+                    if ready_tx.send(()).is_err() {
+                        return Err("录屏抓帧线程启动已取消。".into());
+                    }
+                    let _close_sink = CloseSink(sink.clone());
                     let freq = qpc_freq();
                     let interval_ticks = (freq / u64::from(fps.max(1))).max(1);
                     let ripple_ticks = (freq * 320) / 1000;
@@ -643,20 +726,11 @@ pub mod win_capture {
                     Ok(())
                 })
                 .map_err(|e| e.to_string())?;
-            Ok(Self {
-                handle: Some(handle),
-            })
-        }
-
-        pub fn join(&mut self) -> Result<()> {
-            if let Some(h) = self.handle.take() {
-                match h.join() {
-                    Ok(res) => res,
-                    Err(_) => Err("录屏抓帧线程异常退出。".into()),
-                }
-            } else {
-                Ok(())
+            if ready_rx.recv().is_err() {
+                join_capture(handle)?;
+                return Err("录屏抓帧线程启动失败。".into());
             }
+            Ok(handle)
         }
     }
 
@@ -706,7 +780,7 @@ pub mod win_capture {
 mod tests {
     use super::*;
     use std::{
-        sync::{mpsc, Arc, Barrier},
+        sync::{atomic::AtomicUsize, mpsc, Arc, Barrier},
         thread,
         time::Duration,
     };
@@ -761,6 +835,117 @@ mod tests {
     #[test]
     fn cancel_wakes_capture_entering_pause_wait() {
         wake_during_pause_check(|control| control.signal_stop(true), false, true);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum StartupFailure {
+        Audio,
+        Capture,
+        MiniBar,
+    }
+
+    fn check_startup_rollback(failure: StartupFailure, expected_workers: usize) {
+        struct StartupWindow(Arc<AtomicUsize>, usize);
+
+        impl Drop for StartupWindow {
+            fn drop(&mut self) {
+                assert_eq!(self.0.load(Ordering::Acquire), self.1);
+            }
+        }
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let starter = thread::spawn(move || {
+            let queue = Arc::new(BoundedFrameQueue::new(2, 4));
+            let control = Arc::new(CaptureControl::new());
+            control.set_paused(true);
+            let exited = Arc::new(AtomicUsize::new(0));
+            let launch = || -> Result<(), StartupFailure> {
+                let mut guard = StartupGuard::new(
+                    queue.clone(),
+                    |queue| queue.close(),
+                    control.clone(),
+                    StartupWindow(exited.clone(), expected_workers),
+                );
+                guard.encoder = Some(thread::spawn({
+                    let queue = queue.clone();
+                    let control = control.clone();
+                    let exited = exited.clone();
+                    move || {
+                        assert!(queue.pop().is_none());
+                        assert!(control.abort.load(Ordering::Acquire));
+                        exited.fetch_or(1, Ordering::Release);
+                    }
+                }));
+                let producer = |worker| {
+                    let control = control.clone();
+                    let exited = exited.clone();
+                    move || {
+                        assert!(!control.wait_while_paused());
+                        assert!(control.abort.load(Ordering::Acquire));
+                        exited.fetch_or(worker, Ordering::Release);
+                    }
+                };
+                if failure == StartupFailure::Audio {
+                    return Err(failure);
+                }
+                guard.audio = Some(thread::spawn(producer(2)));
+                if failure == StartupFailure::Capture {
+                    return Err(failure);
+                }
+                let capture = producer(4);
+                guard.capture = Some(thread::spawn(move || {
+                    capture();
+                    Ok(())
+                }));
+                Err(StartupFailure::MiniBar)
+            };
+            assert_eq!(launch(), Err(failure));
+            assert_eq!(Arc::strong_count(&queue), 1);
+            assert_eq!(Arc::strong_count(&control), 1);
+            done_tx.send(()).unwrap();
+        });
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        starter.join().unwrap();
+    }
+
+    #[test]
+    fn audio_start_failure_reclaims_encoder_and_queue() {
+        check_startup_rollback(StartupFailure::Audio, 0b001);
+    }
+
+    #[test]
+    fn capture_start_failure_reclaims_audio_and_encoder() {
+        check_startup_rollback(StartupFailure::Capture, 0b011);
+    }
+
+    #[test]
+    fn minibar_start_failure_reclaims_all_workers_before_ui() {
+        check_startup_rollback(StartupFailure::MiniBar, 0b111);
+    }
+
+    #[test]
+    fn startup_disarm_transfers_live_resources() {
+        let control = Arc::new(CaptureControl::new());
+        let mut guard = StartupGuard::new(
+            BoundedFrameQueue::new(2, 4),
+            BoundedFrameQueue::close,
+            control,
+            "mini bar",
+        );
+        guard.encoder = Some(thread::spawn(|| {}));
+        guard.audio = Some(thread::spawn(|| {}));
+        guard.capture = Some(thread::spawn(|| Ok(())));
+        let started = guard.disarm();
+        assert!(!started.control.stop.load(Ordering::Acquire));
+        started.queue.push(CapturedFrame {
+            bgra: vec![0; 4],
+            pts_100ns: 1,
+        });
+        assert_eq!(started.queue.pop().unwrap().pts_100ns, 1);
+        assert_eq!(started.ui, "mini bar");
+        join_capture(started.capture).unwrap();
+        started.audio.unwrap().join().unwrap();
+        started.encoder.join().unwrap();
     }
 
     #[test]
