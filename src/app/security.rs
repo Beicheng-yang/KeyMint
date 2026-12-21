@@ -1,7 +1,10 @@
 use crate::core::win::*;
 use windows_sys::Win32::{
     Security::*,
-    System::Threading::{GetCurrentProcess, OpenProcessToken, QueryFullProcessImageNameW},
+    System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    },
 };
 
 pub(crate) struct Handle(pub HANDLE);
@@ -106,6 +109,39 @@ pub(crate) unsafe fn windows_dir() -> Result<PathBuf> {
         return Err(error("无法定位 Windows 目录"));
     }
     Ok(OsString::from_wide(&path[..len]).into())
+}
+
+pub(crate) unsafe fn shell_process(access: u32) -> Result<Handle> {
+    let shell = GetShellWindow();
+    if shell.is_null() {
+        return Err("找不到当前会话的桌面资源管理器。".into());
+    }
+    let mut pid = 0;
+    if GetWindowThreadProcessId(shell, &mut pid) == 0 || pid == 0 {
+        return Err(error("无法定位桌面资源管理器"));
+    }
+    let process = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if process.is_null() {
+        return Err(error("无法打开桌面资源管理器"));
+    }
+    let process = Handle(process);
+    let actual = process_path(process.0)?;
+    let expected = windows_dir()?.join("explorer.exe");
+    if !actual.as_os_str().eq_ignore_ascii_case(expected.as_os_str()) {
+        return Err("桌面资源管理器路径异常。".into());
+    }
+    let shell_token = token(process.0, TOKEN_QUERY)?;
+    let current = token(GetCurrentProcess(), TOKEN_QUERY)?;
+    if !same_session_user(shell_token.0, current.0)? {
+        return Err("桌面资源管理器不是同会话、同用户进程。".into());
+    }
+    if integrity(shell_token.0)? != SECURITY_MANDATORY_MEDIUM_RID as u32 {
+        return Err("桌面资源管理器完整性级别不是 Medium。".into());
+    }
+    if elevated_token(shell_token.0)? {
+        return Err("桌面资源管理器处于管理员权限。".into());
+    }
+    Ok(process)
 }
 
 use std::{os::windows::ffi::OsStrExt, path::Path};

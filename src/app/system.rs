@@ -14,10 +14,7 @@ use windows::{
     },
 };
 use windows_sys::Win32::{
-    Security::TOKEN_QUERY,
-    System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID,
-    System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-    UI::Shell::ShellExecuteW,
+    System::Threading::PROCESS_QUERY_LIMITED_INFORMATION, UI::Shell::ShellExecuteW,
 };
 
 pub struct Apartment;
@@ -100,22 +97,7 @@ unsafe fn explorer_launch(target: &str, args: Option<&str>) -> Result<()> {
         {
             return Err("找不到当前会话的桌面资源管理器。".into());
         }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return Err(security::error("无法检查桌面资源管理器"));
-        }
-        let process = security::Handle(process);
-        let actual = security::process_path(process.0)?;
-        let expected = security::windows_dir()?.join("explorer.exe");
-        let token = security::token(process.0, TOKEN_QUERY)?;
-        let current = security::token(GetCurrentProcess(), TOKEN_QUERY)?;
-        if !actual.as_os_str().eq_ignore_ascii_case(expected.as_os_str())
-            || !security::same_session_user(token.0, current.0)?
-            || security::integrity(token.0)? != SECURITY_MANDATORY_MEDIUM_RID as u32
-            || security::elevated_token(token.0)?
-        {
-            return Err("桌面资源管理器不是同会话、同用户的普通权限进程。".into());
-        }
+        security::shell_process(PROCESS_QUERY_LIMITED_INFORMATION)?;
         Ok(())
     };
     let com_error = |err| format!("无法通过普通权限的桌面资源管理器打开 {target}：{err}");
