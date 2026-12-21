@@ -54,6 +54,8 @@ mod record_gif_test;
 #[cfg(all(test, not(windows)))]
 #[path = "tools/record/mp4.rs"]
 mod record_mp4_test;
+#[path = "tools/record/output.rs"]
+mod record_output;
 #[cfg(all(test, not(windows)))]
 #[path = "tools/record/audio.rs"]
 mod record_audio_test;

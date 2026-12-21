@@ -80,8 +80,12 @@ pub fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize, nv12: &mut [u8]) {
 #[cfg(windows)]
 pub mod win_mp4 {
     use super::*;
-    use crate::core::win::*;
-    use std::{ffi::c_void, mem::transmute_copy, path::PathBuf};
+    use crate::{core::win::*, record_output::RecordingOutput};
+    use std::{
+        ffi::c_void,
+        mem::transmute_copy,
+        path::{Path, PathBuf},
+    };
     use windows::core::GUID;
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
@@ -327,8 +331,7 @@ pub mod win_mp4 {
         nv12_buf: Vec<u8>,
         last_video_pts: Option<i64>,
         last_audio_pts: Option<i64>,
-        temp_path: PathBuf,
-        final_path: PathBuf,
+        output: RecordingOutput,
         _mf: MfGuard,
         _com: ComGuard,
         dlls: MfDlls,
@@ -354,10 +357,11 @@ pub mod win_mp4 {
             hr((dlls.startup)(MF_VERSION, MFSTARTUP_NOSOCKET), "无法启动 Media Foundation")?;
             let mf = MfGuard(Some(dlls.shutdown));
 
+            let output = RecordingOutput::new(temp_path, final_path);
             let bitrate = mp4_bitrate(width, height, fps, quality);
             let setup = match Self::init_writer(
                 &dlls,
-                &temp_path,
+                output.temp_path(),
                 width as u32,
                 height as u32,
                 fps,
@@ -367,10 +371,10 @@ pub mod win_mp4 {
             ) {
                 Ok(v) => v,
                 Err(_) => {
-                    let _ = std::fs::remove_file(&temp_path);
+                    let _ = std::fs::remove_file(output.temp_path());
                     Self::init_writer(
                         &dlls,
-                        &temp_path,
+                        output.temp_path(),
                         width as u32,
                         height as u32,
                         fps,
@@ -378,10 +382,7 @@ pub mod win_mp4 {
                         with_audio,
                         false,
                     )
-                    .map_err(|err| {
-                        let _ = std::fs::remove_file(&temp_path);
-                        format!("无法初始化 MP4 H.264 编码器（可切换 GIF 录屏）：{err}")
-                    })?
+                    .map_err(|err| format!("无法初始化 MP4 H.264 编码器（可切换 GIF 录屏）：{err}"))?
                 }
             };
 
@@ -396,8 +397,7 @@ pub mod win_mp4 {
                 nv12_buf: vec![0u8; yuv_len],
                 last_video_pts: None,
                 last_audio_pts: None,
-                temp_path,
-                final_path,
+                output,
                 _mf: mf,
                 _com: com,
                 dlls,
@@ -406,7 +406,7 @@ pub mod win_mp4 {
 
         unsafe fn init_writer(
             dlls: &MfDlls,
-            temp_path: &PathBuf,
+            temp_path: &Path,
             w: u32,
             h: u32,
             fps: u32,
@@ -618,37 +618,14 @@ pub mod win_mp4 {
             drop(writer);
             hr(fin_hr, "完成 MP4 封装失败")?;
 
-            if let Some(parent) = self.final_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("无法创建录屏目录：{}（{e}）", parent.display()))?;
-            }
-            std::fs::rename(&self.temp_path, &self.final_path).map_err(|e| {
-                format!(
-                    "无法保存 MP4 文件「{}」：{e}",
-                    self.final_path.display()
-                )
-            })?;
-            let bytes = std::fs::metadata(&self.final_path)
+            let path = self.output.publish("MP4")?;
+            let bytes = std::fs::metadata(&path)
                 .map(|m| m.len())
                 .unwrap_or(0);
             let duration_secs = self
                 .last_video_pts
                 .map_or(1, |pts| ((pts.max(0) + 5_000_000) / 10_000_000).max(1) as u64);
-            Ok((self.final_path.clone(), bytes, duration_secs))
-        }
-
-        pub unsafe fn abort(mut self) {
-            self.writer.take();
-            let _ = std::fs::remove_file(&self.temp_path);
-        }
-    }
-
-    impl Drop for Mp4Writer {
-        fn drop(&mut self) {
-            self.writer.take();
-            if self.temp_path.exists() {
-                let _ = std::fs::remove_file(&self.temp_path);
-            }
+            Ok((path, bytes, duration_secs))
         }
     }
 }

@@ -16,6 +16,7 @@ use crate::{
         gfx::Area,
         win::*,
     },
+    record_output::available_paths,
     tools::clipboard::{monitor, service::Library},
 };
 use audio::win_audio::{probe_devices, AudioThread, Mp4Item, Mp4MuxQueue};
@@ -414,8 +415,9 @@ impl Controller {
             .unwrap()
             .take()
             .unwrap_or_else(|| Err("录屏编码线程未返回结果。".into()));
+        let outcome = enc_res?;
         cap_res?;
-        let Some(outcome) = enc_res? else {
+        let Some(outcome) = outcome else {
             return Ok(());
         };
         let auto_copy = self
@@ -499,7 +501,7 @@ impl Controller {
         match &sink {
             FrameSink::Gif(queue) => {
                 let q_enc = queue.clone();
-                let (final_path, temp_path) = next_output_paths(&dir, "gif");
+                let (final_path, temp_path) = next_output_paths(&dir, "gif")?;
                 let mut stream =
                     GifStream::create(temp_path, final_path, out_w as u16, out_h as u16)?;
                 let encoder = thread::Builder::new()
@@ -508,7 +510,6 @@ impl Controller {
                         let outcome = (|| -> Result<Option<EncodedOutcome>> {
                             while let Some(frame) = q_enc.pop() {
                                 if ctrl_enc.abort.load(Ordering::Acquire) {
-                                    stream.abort();
                                     return Ok(None);
                                 }
                                 let (keep_going, recycled) =
@@ -522,7 +523,6 @@ impl Controller {
                                 }
                             }
                             if ctrl_enc.abort.load(Ordering::Acquire) {
-                                stream.abort();
                                 return Ok(None);
                             }
                             let end_pts = tl_enc.lock().unwrap().effective_100ns(qpc_now());
@@ -551,7 +551,7 @@ impl Controller {
             }
             FrameSink::Mp4(mux) => {
                 let mux_enc = mux.clone();
-                let (final_path, temp_path) = next_output_paths(&dir, "mp4");
+                let (final_path, temp_path) = next_output_paths(&dir, "mp4")?;
                 let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(0);
                 let fps = opts.fps;
                 let quality = opts.quality;
@@ -579,7 +579,6 @@ impl Controller {
                         let outcome = (|| -> Result<Option<EncodedOutcome>> {
                             while let Some(item) = mux_enc.pop() {
                                 if ctrl_enc.abort.load(Ordering::Acquire) {
-                                    writer.abort();
                                     return Ok(None);
                                 }
                                 match item {
@@ -599,7 +598,6 @@ impl Controller {
                                 }
                             }
                             if ctrl_enc.abort.load(Ordering::Acquire) {
-                                writer.abort();
                                 return Ok(None);
                             }
                             let (path, bytes, duration_secs) = writer.finish()?;
@@ -712,21 +710,15 @@ impl Controller {
     }
 }
 
-unsafe fn next_output_paths(dir: &Path, ext: &str) -> (PathBuf, PathBuf) {
+unsafe fn next_output_paths(dir: &Path, ext: &str) -> Result<(PathBuf, PathBuf)> {
     let mut st = zeroed();
     GetLocalTime(&mut st);
     let stamp = format!(
         "{:04}{:02}{:02}_{:02}{:02}{:02}",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     );
-    let mut final_path = dir.join(format!("KeyMint_{stamp}.{ext}"));
-    let mut idx = 1u32;
-    while final_path.exists() {
-        final_path = dir.join(format!("KeyMint_{stamp}_{idx}.{ext}"));
-        idx += 1;
-    }
-    let temp_path = dir.join(format!(".keymint-tmp-{stamp}-{idx}.{ext}"));
-    (final_path, temp_path)
+    available_paths(dir, &stamp, ext)
+        .map_err(|error| format!("无法检查录屏输出路径「{}」：{error}", dir.display()))
 }
 
 fn format_bytes(n: u64) -> String {

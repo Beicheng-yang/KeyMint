@@ -1,10 +1,11 @@
 //! 纯 Rust 流式有界 GIF 编码器（量化加速、累计误差延时补偿、80 MB / 180s 上限安全收尾）。
 //! 作者：yangyang
 
+use crate::record_output::RecordingOutput;
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 pub const MAX_GIF_LONG_EDGE: i32 = 1920;
@@ -76,8 +77,7 @@ impl<W: Write> Write for CountingWriter<W> {
 
 pub struct GifStream {
     encoder: Option<gif::Encoder<CountingWriter<BufWriter<File>>>>,
-    temp_path: PathBuf,
-    final_path: PathBuf,
+    output: RecordingOutput,
     width: u16,
     height: u16,
     pending: Option<(Vec<u8>, i64)>,
@@ -96,8 +96,12 @@ pub struct GifOutcome {
 
 impl GifStream {
     pub fn create(temp_path: PathBuf, final_path: PathBuf, width: u16, height: u16) -> Result<Self, String> {
-        let file = File::create(&temp_path)
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
             .map_err(|e| format!("无法创建 GIF 临时文件：{}（{e}）", temp_path.display()))?;
+        let output = RecordingOutput::new(temp_path, final_path);
         let writer = CountingWriter {
             inner: BufWriter::with_capacity(64 * 1024, file),
             bytes: 0,
@@ -109,8 +113,7 @@ impl GifStream {
             .map_err(|e| format!("无法写入 GIF 循环头：{e}"))?;
         Ok(Self {
             encoder: Some(encoder),
-            temp_path,
-            final_path,
+            output,
             width,
             height,
             pending: None,
@@ -187,41 +190,17 @@ impl GifStream {
             .map_err(|e| format!("刷新 GIF 文件缓存失败：{e}"))?;
         drop(inner);
 
-        if let Some(parent) = self.final_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("无法创建录屏目录：{}（{e}）", parent.display()))?;
-        }
-        std::fs::rename(&self.temp_path, &self.final_path).map_err(|e| {
-            format!(
-                "无法保存 GIF 文件「{}」：{e}",
-                self.final_path.display()
-            )
-        })?;
-        let bytes = std::fs::metadata(&self.final_path)
+        let path = self.output.publish("GIF")?;
+        let bytes = std::fs::metadata(&path)
             .map(|m| m.len())
             .unwrap_or(writer.bytes);
         let duration_secs = ((self.delays.total_cs() + 50) / 100).max(1) as u64;
         Ok(GifOutcome {
-            path: self.final_path.clone(),
+            path,
             bytes,
             duration_secs,
             limit_reason: self.limit_reason.take(),
         })
-    }
-
-    pub fn abort(mut self) {
-        self.pending.take();
-        self.encoder.take();
-        let _ = std::fs::remove_file(&self.temp_path);
-    }
-}
-
-impl Drop for GifStream {
-    fn drop(&mut self) {
-        self.encoder.take();
-        if Path::new(&self.temp_path).exists() {
-            let _ = std::fs::remove_file(&self.temp_path);
-        }
     }
 }
 
@@ -273,9 +252,27 @@ mod tests {
         let out2 = dir.path().join("never.gif");
         let mut aborted = GifStream::create(tmp2.clone(), out2.clone(), 4, 4).unwrap();
         aborted.push_frame(vec![0u8; 64], 0).unwrap();
-        aborted.abort();
+        drop(aborted);
         assert!(!tmp2.exists());
         assert!(!out2.exists());
+    }
+
+    #[test]
+    fn gif_rename_failure_keeps_complete_playable_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp_path = dir.path().join(".recording.gif");
+        let final_path = dir.path().join("blocked.gif");
+        std::fs::create_dir(&final_path).unwrap();
+        let mut stream = GifStream::create(temp_path.clone(), final_path, 4, 4).unwrap();
+        stream.push_frame(vec![0; 64], 0).unwrap();
+        let error = stream.finish(1_000_000).err().unwrap();
+        assert!(error.contains(&temp_path.display().to_string()));
+        let data = std::fs::read(temp_path).unwrap();
+        assert_eq!(data.last(), Some(&0x3B));
+        let mut decoder = gif::DecodeOptions::new().read_info(data.as_slice()).unwrap();
+        let frame = decoder.read_next_frame().unwrap().unwrap();
+        assert_eq!((frame.width, frame.height), (4, 4));
+        assert!(decoder.read_next_frame().unwrap().is_none());
     }
 
     #[test]
