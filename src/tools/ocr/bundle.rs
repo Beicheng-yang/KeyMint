@@ -1,7 +1,7 @@
-use super::{cleanup_result, path_error, remove_engine, Result, MODELS};
+use super::{cleanup_result, path_error, Result, MODELS};
 use crate::{
     app::security,
-    core::fs_safe::Directory,
+    core::fs_safe::{remove_ocr, ActivityLock, Directory, ManagedOcr, OcrDirectory},
     ocr_prepare::{complete, regular_file, retry},
 };
 use flate2::read::GzDecoder;
@@ -37,7 +37,8 @@ fn fingerprint() -> &'static str {
         let bytes = std::iter::once(ENGINE_DATA)
             .chain(MODEL_DATA)
             .flatten()
-            .copied();
+            .copied()
+            .chain(b"keymint-ocr-managed-v1".iter().copied());
         format!("{:016x}", fnv1a(bytes))
     })
 }
@@ -55,15 +56,20 @@ fn local_cache() -> PathBuf {
     cache_path(&base, fingerprint())
 }
 
-pub(super) fn current() -> Result<PathBuf> {
+pub(super) fn protected_root() -> Result<PathBuf> {
     unsafe {
-        if security::elevated()? {
-            let root = security::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)?.join("KeyMint");
-            security::secure_dir(&root)?;
-            let cache = root.join("ocr");
-            security::secure_dir(&cache)?;
-            return Ok(cache.join(format!("ocr-cache-{}", fingerprint())));
-        }
+        let root = security::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)?
+            .join("KeyMint");
+        security::secure_dir(&root)?;
+        let cache = root.join("ocr");
+        security::secure_dir(&cache)?;
+        Ok(cache)
+    }
+}
+
+pub(super) fn current() -> Result<PathBuf> {
+    if unsafe { security::elevated()? } {
+        return Ok(protected_root()?.join(format!("ocr-cache-{}", fingerprint())));
     }
     Ok(local_cache())
 }
@@ -131,62 +137,90 @@ fn unpack(data: &[u8], path: &Path) -> Result<()> {
     Ok(())
 }
 
-struct Staging(PathBuf);
+struct Staging {
+    path: PathBuf,
+    active: Option<ManagedOcr>,
+    elevated: bool,
+}
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        cleanup_result(remove_engine(&self.0));
+        let result = match self.active.take() {
+            Some(active) => active.remove(&self.path, OcrDirectory::Cache, self.elevated),
+            None => remove_ocr(&self.path, OcrDirectory::Cache, self.elevated).map(|_| ()),
+        };
+        cleanup_result(result);
     }
 }
 
-fn extract(root: &Path, path: &Path) -> Result<()> {
-    let stage = Staging(
-        tempfile::Builder::new()
-            .prefix("ocr-cache-stage-")
-            .tempdir_in(root)
-            .map_err(|e| path_error("无法创建解包暂存目录", root, e))?
-            .keep(),
-    );
-    let models = stage.0.join("models");
+fn extract(root: &Path, path: &Path, elevated: bool) -> Result<()> {
+    let temporary = tempfile::Builder::new()
+        .prefix("ocr-cache-stage-")
+        .tempdir_in(root)
+        .map_err(|e| path_error("无法创建解包暂存目录", root, e))?
+        .keep();
+    let mut stage = Staging {
+        active: Some(ManagedOcr::create(&temporary)?),
+        path: temporary,
+        elevated,
+    };
+    let models = stage.path.join("models");
     fs::create_dir(&models).map_err(|e| path_error("无法创建模型目录", &models, e))?;
-    unpack(ENGINE_DATA, &stage.0.join("RapidOcrOnnx.exe"))?;
+    unpack(ENGINE_DATA, &stage.path.join("RapidOcrOnnx.exe"))?;
     for (name, data) in MODELS.into_iter().zip(MODEL_DATA) {
         unpack(data, &models.join(name))?;
     }
-    let licenses = stage.0.join("licenses.txt");
+    let licenses = stage.path.join("licenses.txt");
     fs::write(&licenses, asset!("licenses.txt"))
         .map_err(|e| path_error("无法写入许可文件", &licenses, e))?;
-    let marker = stage.0.join(".ready");
+    let marker = stage.path.join(".ready");
     fs::write(&marker, fingerprint())
         .map_err(|e| path_error("无法写入缓存就绪标记", &marker, e))?;
 
-    // All unpack and marker handles are closed before publishing the directory.
-    retry(&[100, 200, 300, 450, 550], |retried| {
-        if retried && ready(path)? {
-            return Ok(());
-        }
-        fs::rename(&stage.0, path)
+    // Windows needs all child handles closed for the rename. The cache root lock
+    // remains held from staging creation until the published directory is locked.
+    drop(stage.active.take());
+    retry(&[100, 200, 300], |_| fs::rename(&stage.path, path)).map_err(|e| {
+        path_error(
+            &format!("无法发布缓存「{}」到", stage.path.display()),
+            path,
+            e,
+        )
     })
-    .map_err(|e| path_error(&format!("无法发布缓存「{}」到", stage.0.display()), path, e))
 }
 
-fn prepare(path: &Path) -> Result<()> {
+fn cache_gate(root: &Path) -> io::Result<Option<ActivityLock>> {
+    ActivityLock::open(&root.join(".cache-publish.lock"), true)
+}
+
+fn prepare(path: &Path) -> Result<ManagedOcr> {
     let root = path.parent().unwrap();
     fs::create_dir_all(root).map_err(|e| path_error("无法创建缓存根目录", root, e))?;
     let _root = Directory::open(root)
         .and_then(|dir| dir.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)))
         .map_err(|e| path_error("无法检查缓存根目录", root, e))?;
-    if unsafe { security::elevated()? }
-        && Directory::open(path).map_err(|e| path_error("无法检查缓存", path, e))?.is_some()
+    let _gate = retry(&[100, 200, 300, 450, 550], |_| {
+        cache_gate(root)?.ok_or_else(|| io::Error::from_raw_os_error(32))
+    })
+    .map_err(|e| path_error("无法锁定缓存根目录", root, e))?;
+    let elevated = unsafe { security::elevated()? };
+    if elevated
+        && Directory::open(path)
+            .map_err(|e| path_error("无法检查识字缓存", path, e))?
+            .is_some()
         && !unsafe { security::protected_path(path)? }
     {
         return Err(format!("识字缓存权限不安全：{}", path.display()));
     }
     if !ready(path).map_err(|e| path_error("无法检查缓存", path, e))? {
-        remove_checked(path)?;
-        extract(root, path)?;
+        if !remove_ocr(path, OcrDirectory::Cache, elevated)? {
+            return Err("识字缓存正在使用，请稍后重试。".into());
+        }
+        extract(root, path, elevated)?;
     }
-    Ok(())
+    let active = ManagedOcr::open(path)?.ok_or("识字缓存正在使用，请稍后重试。")?;
+    active.verify_owner(path)?;
+    Ok(active)
 }
 
 pub(super) fn with_engine<T>(run: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
@@ -194,87 +228,58 @@ pub(super) fn with_engine<T>(run: impl FnOnce(&Path) -> Result<T>) -> Result<T> 
         return run(&path);
     }
     let path = current()?;
-    prepare(&path).map_err(|e| format!("无法准备内置识字组件：{e}"))?;
+    let _active = prepare(&path).map_err(|e| format!("无法准备内置识字组件：{e}"))?;
     check_protected(&path)?;
     run(&path)
 }
 
-pub(super) fn remove_checked(path: &Path) -> Result<()> {
-    if unsafe { security::elevated()? } {
-        if Directory::open(path).map_err(|e| path_error("无法检查识字缓存", path, e))?.is_none() {
-            return Ok(());
-        }
-        let validate = |path: &Path| {
-            if unsafe { security::protected_path(path)? } {
-                Ok(())
-            } else {
-                Err(format!("无法清理权限不安全的识字缓存：{}", path.display()))
-            }
-        };
-        validate(path)?;
-        let models = path.join("models");
-        if Directory::open(&models).map_err(|e| path_error("无法检查模型目录", &models, e))?.is_some() {
-            validate(&models)?;
-        }
+pub(super) fn clear() -> Result<()> {
+    let path = current()?;
+    let root = path.parent().unwrap();
+    let Some(_root) =
+        Directory::open(root).map_err(|e| path_error("无法检查缓存根目录", root, e))?
+    else {
+        return Ok(());
+    };
+    let _gate = cache_gate(root)
+        .map_err(|e| path_error("无法锁定缓存根目录", root, e))?
+        .ok_or("识字缓存正在准备，请稍后重试。")?;
+    if !remove_ocr(&path, OcrDirectory::Cache, unsafe { security::elevated()? })? {
+        return Err("识字缓存正在使用，请稍后重试。".into());
     }
-    remove_engine(path)
+    Ok(())
 }
 
 pub(super) fn cleanup() {
-    // Hold the OCR reservation until the directory scan and cleanup finish.
-    let Ok(_engine) = super::EngineUse::begin() else {
-        return;
-    };
-    let elevated = match unsafe { security::elevated() } {
-        Ok(elevated) => elevated,
-        Err(error) => return cleanup_result(Err(error)),
-    };
-    match sidecar() {
-        Ok(Some(_)) => return,
-        Ok(None) => (),
-        Err(error) => {
-            cleanup_result(Err(error));
-            return;
-        }
-    }
-    let path = match current() {
-        Ok(path) => path,
-        Err(error) => return cleanup_result(Err(error)),
-    };
-    let root = path.parent().unwrap();
-    let _root = match Directory::open(root) {
-        Ok(Some(directory)) => directory,
-        Ok(None) => return,
-        Err(error) => {
-            cleanup_result(Err(path_error("无法检查缓存根目录", root, error)));
-            return;
-        }
-    };
-    let result = (|| {
+    cleanup_result((|| {
+        let elevated = unsafe { security::elevated()? };
+        let path = current()?;
+        let root = path.parent().unwrap();
+        let Some(_root) =
+            Directory::open(root).map_err(|e| path_error("无法检查缓存根目录", root, e))?
+        else {
+            return Ok(());
+        };
+        let Some(_gate) =
+            cache_gate(root).map_err(|e| path_error("无法锁定缓存根目录", root, e))?
+        else {
+            return Ok(());
+        };
         let entries = fs::read_dir(root).map_err(|e| path_error("无法枚举缓存根目录", root, e))?;
         for entry in entries {
             let entry = entry.map_err(|e| path_error("无法读取缓存目录项", root, e))?;
             let old = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if old != path && name.starts_with("ocr-cache-") {
-                cleanup_result(remove_checked(&old));
-            } else if elevated && name.starts_with("capture-") {
-                let directory = entry.file_type()
-                    .map_err(|e| path_error("无法检查截图工作目录", &old, e))?;
-                if directory.is_dir() {
-                    let cleaned = match unsafe { security::protected_path(&old) } {
-                        Ok(true) => crate::core::fs_safe::remove_files(&old),
-                        Ok(false) => Err(format!("无法清理权限不安全的截图工作目录：{}", old.display())),
-                        Err(error) => Err(error),
-                    };
-                    cleanup_result(cleaned);
-                }
+            if old != path
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("ocr-cache-")
+            {
+                cleanup_result(remove_ocr(&old, OcrDirectory::Cache, elevated).map(|_| ()));
             }
         }
         Ok(())
-    })();
-    cleanup_result(result);
+    })());
 }
 
 #[cfg(test)]
@@ -287,11 +292,10 @@ mod tests {
         let unexpected = target.join("unexpected");
         fs::create_dir_all(&unexpected).unwrap();
 
-        let error = prepare(&target).unwrap_err();
-        assert!(error.contains("无法删除文件"));
-        assert!(error.contains(&unexpected.display().to_string()));
+        let error = prepare(&target).err().unwrap();
+        assert!(error.contains(&target.display().to_string()));
         assert!(unexpected.is_dir());
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
     }
 
     #[test]

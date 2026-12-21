@@ -1,6 +1,6 @@
 pub(crate) mod binding;
 pub(crate) mod config;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) mod fs_safe;
 pub(crate) mod gfx;
 pub(crate) mod hotkey;

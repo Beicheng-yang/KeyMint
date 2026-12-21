@@ -4,7 +4,7 @@ mod bundle;
 mod restricted;
 
 use crate::core::{
-    fs_safe::{cleanup_result, path_error, remove_engine, remove_files, Directory},
+    fs_safe::{cleanup_result, path_error, remove_ocr, Directory, ManagedOcr, OcrDirectory},
     win::*,
 };
 use std::{
@@ -121,48 +121,57 @@ pub fn clear_cache() -> Result<()> {
     let _use = EngineUse::begin()?;
     #[cfg(feature = "bundled-ocr")]
     {
-        let path = bundle::current()?;
-        let root = path.parent().unwrap();
-        if let Some(_root) =
-            Directory::open(root).map_err(|err| path_error("无法检查缓存根目录", root, err))?
-        {
-            bundle::remove_checked(&path)?;
-        }
-        Ok(())
+        bundle::clear()
     }
     #[cfg(not(feature = "bundled-ocr"))]
     Err("当前版本使用程序旁置 OCR 组件。".into())
 }
 
+fn work_root(elevated: bool) -> Result<PathBuf> {
+    #[cfg(feature = "bundled-ocr")]
+    if elevated {
+        return bundle::protected_root();
+    }
+    if elevated {
+        return Err("管理员模式仅支持内置 OCR 组件。".into());
+    }
+    Ok(std::env::temp_dir().join("KeyMint-OCR-Work"))
+}
+
 pub fn cleanup() {
-    let elevated = match unsafe { crate::app::security::elevated() } {
-        Ok(elevated) => elevated,
-        Err(err) => return cleanup_result(Err(err)),
-    };
-    if !elevated {
-    if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
-        for entry in entries
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("LumaSnap-OCR-") {
-                cleanup_result(remove_engine(&entry.path()));
-            } else if name.starts_with("LumaSnap-Capture-") {
-                cleanup_result(remove_files(&entry.path()));
+    let result = (|| {
+        let elevated = unsafe { crate::app::security::elevated()? };
+        if elevated && !cfg!(feature = "bundled-ocr") {
+            return Ok(());
+        }
+        let root = work_root(elevated)?;
+        let Some(_root) = Directory::open(&root)
+            .map_err(|e| path_error("无法核验 OCR 工作根目录", &root, e))? else {
+            return Ok(());
+        };
+        for entry in fs::read_dir(&root).map_err(|e| path_error("无法枚举 OCR 工作根目录", &root, e))? {
+            let entry = entry.map_err(|e| path_error("无法读取 OCR 工作目录项", &root, e))?;
+            if entry.file_name().to_string_lossy().starts_with("capture-") {
+                let path = entry.path();
+                cleanup_result(remove_ocr(&path, OcrDirectory::Capture, elevated).map(|_| ()));
             }
         }
-    }
-    }
+        Ok(())
+    })();
+    cleanup_result(result);
     #[cfg(feature = "bundled-ocr")]
     bundle::cleanup();
 }
 
-struct CaptureWorkspace(PathBuf);
+struct CaptureWorkspace {
+    path: PathBuf,
+    active: Option<ManagedOcr>,
+    elevated: bool,
+}
+
 impl Drop for CaptureWorkspace {
     fn drop(&mut self) {
-        cleanup_result(remove_files(&self.0));
+        cleanup_result(self.active.take().unwrap().remove(&self.path, OcrDirectory::Capture, self.elevated));
     }
 }
 
@@ -171,16 +180,25 @@ fn recognize(engine: &Path, image: Vec<u8>, long: bool) -> Result<String> {
     if elevated && !cfg!(feature = "bundled-ocr") {
         return Err("管理员模式仅支持内置 OCR 组件。".into());
     }
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("LumaSnap-Capture-");
+    let root = work_root(elevated)?;
+    if !elevated {
+        fs::create_dir_all(&root).map_err(|e| path_error("无法创建 OCR 工作根目录", &root, e))?;
+    }
+    let _root = Directory::open(&root)
+        .and_then(|dir| dir.ok_or_else(|| std::io::ErrorKind::NotFound.into()))
+        .map_err(|e| path_error("无法检查 OCR 工作根目录", &root, e))?;
     let directory = if elevated {
-        let root = engine.parent().ok_or("找不到受保护的识字目录。")?;
-        crate::app::security::capture_dir(root)?
+        crate::app::security::capture_dir(&root)?
     } else {
-        builder.tempdir().map_err(|e| e.to_string())?.keep()
+        tempfile::Builder::new().prefix("capture-").tempdir_in(&root)
+            .map_err(|e| path_error("无法创建 OCR 工作目录", &root, e))?.keep()
     };
-    let work = CaptureWorkspace(directory);
-    let work_dir = &work.0;
+    let work = CaptureWorkspace {
+        active: Some(ManagedOcr::create(&directory)?),
+        path: directory,
+        elevated,
+    };
+    let work_dir = &work.path;
     // The OCR CLI uses narrow paths. A private working directory lets all arguments
     // stay ASCII even if the Windows username or installation path is Unicode.
     for model in MODELS {
