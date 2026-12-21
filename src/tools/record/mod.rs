@@ -47,7 +47,7 @@ use windows_sys::Win32::{
     },
 };
 
-pub const RECORD_TIMER: usize = 13;
+use crate::tray_timer::RECORD_TIMER;
 const STOP_HOTKEY_ID: i32 = 9001;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

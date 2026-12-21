@@ -37,19 +37,28 @@ impl Pipe {
         Ok(())
     }
 
+    unsafe fn poll(&self, deadline: Instant) -> Result<Option<u8>> {
+        if Instant::now() >= deadline {
+            return Err("管理员交接超时。".into());
+        }
+        let (mut byte, mut count) = (0, 0);
+        if ReadFile(self.0 .0, &mut byte, 1, &mut count, null_mut()) != 0 {
+            return Ok((count == 1).then_some(byte));
+        }
+        let err = GetLastError();
+        match err {
+            ERROR_NO_DATA | ERROR_PIPE_LISTENING => Ok(None),
+            _ => Err(format!("管理员交接通道已断开（Windows 错误 {err}）。")),
+        }
+    }
+
     unsafe fn read(&self, deadline: Instant) -> Result<u8> {
-        while Instant::now() < deadline {
-            let (mut byte, mut count) = (0, 0);
-            if ReadFile(self.0 .0, &mut byte, 1, &mut count, null_mut()) != 0 && count == 1 {
+        loop {
+            if let Some(byte) = self.poll(deadline)? {
                 return Ok(byte);
-            }
-            let err = GetLastError();
-            if err != ERROR_NO_DATA && err != ERROR_PIPE_LISTENING {
-                return Err(format!("管理员交接通道已断开（Windows 错误 {err}）。"));
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        Err("管理员交接超时。".into())
     }
 
     unsafe fn expect(&self, signal: u8, deadline: Instant) -> Result<()> {
@@ -59,10 +68,20 @@ impl Pipe {
         Ok(())
     }
 
-    pub(super) unsafe fn hand_over(&self, copy: bool) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+    pub(super) unsafe fn begin_handover(&self, copy: bool) -> Result<Instant> {
         self.write(if copy { COPY } else { GO })?;
-        self.expect(ACK, deadline)?;
+        Ok(Instant::now() + Duration::from_secs(5))
+    }
+
+    pub(super) unsafe fn poll_ack(&self, deadline: Instant) -> Result<bool> {
+        match self.poll(deadline)? {
+            None => Ok(false),
+            Some(ACK) => Ok(true),
+            _ => Err("管理员交接协议状态不一致。".into()),
+        }
+    }
+
+    pub(super) unsafe fn commit(&self) -> Result<()> {
         self.write(COMMIT)
     }
 }

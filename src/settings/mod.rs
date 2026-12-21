@@ -831,6 +831,9 @@ impl Settings {
     }
 
     unsafe fn command(&self, hwnd: HWND, id: i32) -> Result<()> {
+        if (*self.app).handoff_quiescing() {
+            return Err("管理员交接正在进行。".into());
+        }
         if (NAV..NAV + TITLES.len() as i32).contains(&id) {
             self.switch_page(hwnd, (id - NAV) as usize);
             return Ok(());

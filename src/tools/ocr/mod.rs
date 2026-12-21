@@ -24,6 +24,10 @@ pub(crate) fn busy() -> bool {
     ENGINE.try_lock().map_or(true, |engine| *engine) || unsafe { result_window::has_copying() }
 }
 
+pub(crate) fn editing() -> bool {
+    unsafe { result_window::has_editing() }
+}
+
 pub(crate) unsafe fn handle_dialog_message(msg: &MSG) -> bool {
     result_window::handle_dialog_message(msg)
 }

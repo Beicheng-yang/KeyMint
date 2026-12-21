@@ -1346,6 +1346,14 @@ pub(super) unsafe fn has_copying() -> bool {
     })
 }
 
+pub(super) unsafe fn has_editing() -> bool {
+    WINDOWS.with(|windows| {
+        windows.borrow().iter().any(|&window| {
+            state(window).as_ref().is_some_and(|cell| cell.borrow().editing)
+        })
+    })
+}
+
 pub(super) unsafe fn close_all() {
     let windows = WINDOWS.with(|windows| windows.borrow().clone());
     for window in windows {

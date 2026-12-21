@@ -2,6 +2,8 @@
 #![windows_subsystem = "windows"]
 #[cfg(windows)]
 mod app;
+#[path = "app/tray_timer.rs"]
+mod tray_timer;
 #[cfg(any(windows, test))]
 #[path = "app/scheduler_xml.rs"]
 mod scheduler_xml;

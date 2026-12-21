@@ -7,6 +7,7 @@ use crate::{
         win::*,
     },
     panel, search, settings,
+    tray_timer::{Timer, ADMIN_TIMER, AWAKE_TIMER, BLUR_TIMER, PASTE_TIMER},
     tools::{
         awake::{self, Awake, Window},
         capture::{pin, run_with, CaptureOutcome, Mode},
@@ -17,6 +18,7 @@ use crate::{
 };
 use std::{
     cell::Cell,
+    sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
@@ -41,10 +43,6 @@ pub const EDIT_KEY: u32 = WM_APP + 11;
 pub(crate) const RECORD_ACTION: u32 = WM_APP + 12;
 pub(crate) const RECORD_NOTIFY: u32 = WM_APP + 13;
 pub(crate) const SWITCH_CAPTURE: u32 = WM_APP + 14;
-const AWAKE_TIMER: usize = 10;
-const BLUR_TIMER: usize = 11;
-const PASTE_TIMER: usize = 12;
-const ADMIN_TIMER: usize = 13;
 const TRAY_CLASS: &str = "LumaSnap.Tray";
 
 thread_local! { static LAST_EXTERNAL: Cell<Option<paste::Target>> = const { Cell::new(None) }; }
@@ -113,31 +111,16 @@ pub struct Resident {
 }
 
 enum Elevation {
-    Connecting(std::sync::mpsc::Receiver<Result<handoff::Pipe>>, bool),
+    Connecting(Receiver<Result<handoff::Pipe>>, bool),
+    Draining(Receiver<Result<()>>, handoff::Pipe, bool),
+    WaitingForAck(handoff::Pipe, Instant),
     Recovering(String, Instant),
-}
-
-unsafe fn other_tray_running(hwnd: HWND) -> bool {
-    let class = wide(TRAY_CLASS);
-    let mut other = FindWindowW(class.as_ptr(), null());
-    while !other.is_null() {
-        // FindWindowW can return the old tray itself while the new tray is starting.
-        let mut pid = 0;
-        if other != hwnd
-            && GetWindowThreadProcessId(other, &mut pid) != 0
-            && pid != windows_sys::Win32::System::Threading::GetCurrentProcessId()
-        {
-            return true;
-        }
-        other = FindWindowExW(null_mut(), other, class.as_ptr(), null());
-    }
-    false
 }
 
 impl Resident {
     fn can_elevate(&self) -> bool {
         !self.busy && !self.recorder.is_active() && self.pending_paste.is_none()
-            && !ocr::busy() && self.hotkey.recording.is_null()
+            && !ocr::busy() && !ocr::editing() && self.hotkey.recording.is_null()
             && !unsafe { history::busy() }
     }
 
@@ -145,12 +128,16 @@ impl Resident {
         self.elevation.is_some()
     }
 
+    pub(crate) fn handoff_quiescing(&self) -> bool {
+        self.busy && self.elevation_pending()
+    }
+
     pub(crate) unsafe fn check_elevation(&self) -> Result<()> {
         if self.elevation_pending() {
             return Err("管理员权限请求正在进行。".into());
         }
         if !self.can_elevate() {
-            return Err("截图、录屏或剪贴板操作正在进行，请完成后重试。".into());
+            return Err("截图、识字编辑、录屏或剪贴板操作正在进行，请完成后重试。".into());
         }
         Ok(())
     }
@@ -172,52 +159,91 @@ impl Resident {
         }
     }
 
+    unsafe fn drain_for_elevation(&mut self, hwnd: HWND) -> Result<Receiver<Result<()>>> {
+        if !self.can_elevate() || settings::command_active(self.settings) {
+            return Err("操作仍在进行，管理员交接已取消。".into());
+        }
+        if RemoveClipboardFormatListener(hwnd) == 0 {
+            return Err(security::error("无法暂停剪贴板监听"));
+        }
+        self.listening = false;
+        self.busy = true;
+        let clipboard = self.clipboard.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("keymint-elevation-drain".into())
+            .spawn(move || {
+                let result = crate::tools::clipboard::monitor::drain(Duration::from_secs(2))
+                    .and_then(|_| clipboard.drain(Duration::from_secs(2)));
+                let _ = tx.send(result);
+            })
+            .map_err(|err| format!("无法启动管理员交接准备：{err}"))?;
+        Ok(rx)
+    }
+
     unsafe fn elevation_tick(&mut self, hwnd: HWND) {
-        use std::sync::mpsc::TryRecvError;
         let Some(elevation) = self.elevation.take() else { return };
-        let result: Result<()> = match elevation {
+        let error = match elevation {
             Elevation::Connecting(receiver, copy) => match receiver.try_recv() {
                 Err(TryRecvError::Empty) => {
                     self.elevation = Some(Elevation::Connecting(receiver, copy));
                     return;
                 }
-                Err(TryRecvError::Disconnected) => Err("管理员交接线程已停止。".into()),
-                Ok(Err(error)) => Err(error),
-                Ok(Ok(pipe)) => {
-                    let result = (|| {
-                        if !self.can_elevate() || settings::command_active(self.settings) {
-                            return Err("操作仍在进行，管理员交接已取消。".into());
-                        }
-                        ocr::close_all();
-                        if RemoveClipboardFormatListener(hwnd) == 0 {
-                            return Err(security::error("无法暂停剪贴板监听"));
-                        }
-                        self.listening = false;
-                        crate::tools::clipboard::monitor::drain(Duration::from_secs(2))?;
-                        self.clipboard.drain(Duration::from_secs(2))?;
-                        self.config.save()?;
-                        self.hotkey.unregister(hwnd);
-                        self.instance.take();
-                        pipe.hand_over(copy)
-                    })();
-                    drop(pipe);
-                    match result {
+                Err(TryRecvError::Disconnected) => "管理员交接线程已停止。".into(),
+                Ok(Err(error)) => error,
+                Ok(Ok(pipe)) => match self.drain_for_elevation(hwnd) {
+                    Ok(receiver) => {
+                        self.elevation = Some(Elevation::Draining(receiver, pipe, copy));
+                        return;
+                    }
+                    Err(error) => error,
+                },
+            },
+            Elevation::Draining(receiver, pipe, copy) => match receiver.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    self.elevation = Some(Elevation::Draining(receiver, pipe, copy));
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => "管理员交接准备线程已停止。".into(),
+                Ok(result) => match result.and_then(|_| {
+                    if ocr::editing() || ocr::busy() {
+                        return Err("识字操作正在进行，管理员交接已取消。".into());
+                    }
+                    self.config.save()?;
+                    self.hotkey.unregister(hwnd);
+                    self.instance.take();
+                    pipe.begin_handover(copy)
+                }) {
+                    Ok(deadline) => {
+                        self.elevation = Some(Elevation::WaitingForAck(pipe, deadline));
+                        return;
+                    }
+                    Err(error) => error,
+                },
+            },
+            Elevation::WaitingForAck(pipe, deadline) => {
+                let result = if ocr::editing() || ocr::busy() {
+                    Err("识字操作正在进行，管理员交接已取消。".into())
+                } else {
+                    pipe.poll_ack(deadline)
+                };
+                match result {
+                    Ok(false) => {
+                        self.elevation = Some(Elevation::WaitingForAck(pipe, deadline));
+                        return;
+                    }
+                    Ok(true) => match pipe.commit() {
                         Ok(()) => {
                             KillTimer(hwnd, ADMIN_TIMER);
+                            ocr::close_all();
                             PostQuitMessage(0);
                             return;
                         }
-                        Err(err) if !self.listening => {
-                            self.busy = true;
-                            self.elevation = Some(Elevation::Recovering(
-                                err, Instant::now() + Duration::from_secs(5),
-                            ));
-                            return;
-                        }
-                        Err(err) => Err(err),
-                    }
+                        Err(error) => error,
+                    },
+                    Err(error) => error,
                 }
-            },
+            }
             Elevation::Recovering(error, deadline) => {
                 let restored = (|| {
                     if self.instance.is_none() {
@@ -231,32 +257,56 @@ impl Resident {
                     self.listening = true;
                     Ok::<_, String>(())
                 })();
-                match restored {
-                    Ok(()) => {
-                        self.busy = false;
-                        Err(error)
-                    }
+                let mut error = match restored {
+                    Ok(()) => error,
                     Err(_) if Instant::now() < deadline => {
                         self.elevation = Some(Elevation::Recovering(error, deadline));
                         return;
                     }
-                    Err(_) if self.instance.is_none() && other_tray_running(hwnd) => {
-                        KillTimer(hwnd, ADMIN_TIMER);
-                        PostQuitMessage(0);
-                        return;
-                    }
-                    Err(recovery_error) => {
-                        self.busy = false;
-                        Err(format!("{error} 管理员交接恢复超时：{recovery_error}"))
-                    }
+                    Err(recovery_error) => format!("{error} 管理员交接恢复超时：{recovery_error}"),
+                };
+                if let Some(warning) = self.hotkey_warning() {
+                    error = format!("{error} {warning}");
                 }
+                self.busy = false;
+                self.finish_elevation(hwnd, &error);
+                return;
             }
         };
-        KillTimer(hwnd, ADMIN_TIMER);
-        if let Err(error) = result {
-            search::everything::start_installed(self.config.launch_everything);
-            settings::elevation_result(self.settings, hwnd, &error);
+        if self.listening {
+            self.finish_elevation(hwnd, &error);
+        } else {
+            self.elevation = Some(Elevation::Recovering(
+                error, Instant::now() + Duration::from_secs(5),
+            ));
         }
+    }
+
+    unsafe fn finish_elevation(&mut self, hwnd: HWND, error: &str) {
+        KillTimer(hwnd, ADMIN_TIMER);
+        search::everything::start_installed(self.config.launch_everything);
+        settings::elevation_result(self.settings, hwnd, error);
+    }
+
+    fn hotkey_warning(&self) -> Option<String> {
+        let mut warnings = Vec::new();
+        let failed = [
+            (self.config.shortcut, "区域截图"),
+            (self.config.search_shortcut, "灵键搜索"),
+            (self.config.launcher_shortcut, "灵键键盘"),
+            (self.config.record_shortcut, "屏幕录制"),
+        ]
+        .into_iter()
+        .zip(self.hotkey.ids)
+        .filter_map(|((shortcut, title), id)| (shortcut.is_some() && id == 0).then_some(title))
+        .collect::<Vec<_>>();
+        if !failed.is_empty() {
+            warnings.push(format!("{}热键已被占用，可在设置中更改。", failed.join("、")));
+        }
+        if self.hotkey.direct_failed != 0 {
+            warnings.push(format!("{} 个直达热键注册失败。", self.hotkey.direct_failed));
+        }
+        (!warnings.is_empty()).then(|| warnings.join(" "))
     }
 
     unsafe fn stop_listening(&mut self, hwnd: HWND) {
@@ -793,12 +843,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 window.hide();
             }
         }
-        WM_TIMER if w == BLUR_TIMER => {
-            KillTimer(hwnd, BLUR_TIMER);
-            if let Some(window) = &(*ptr).window {
-                window.hide();
-            }
-        }
         AWAKE_ACTION => {
             if let Err(err) = (*ptr).awake_action(hwnd, w, l) {
                 show_error(hwnd, &err);
@@ -850,50 +894,59 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
         }
         RENDER_ERROR => show_error(hwnd, "无法绘制灵键面板。"),
-        WM_TIMER if w == record::RECORD_TIMER => {
-            if let Err(err) = (*ptr).recorder.on_timer(hwnd) {
-                show_error(hwnd, &err);
+        WM_TIMER => match Timer::from_id(w) {
+            Some(Timer::Blur) => {
+                KillTimer(hwnd, BLUR_TIMER);
+                if let Some(window) = &(*ptr).window {
+                    window.hide();
+                }
             }
-            let _ = (*ptr).refresh(hwnd);
-        }
-        WM_TIMER if w == ADMIN_TIMER => (*ptr).elevation_tick(hwnd),
-        WM_TIMER if w == PASTE_TIMER => {
-            if let Some(pending) = &(*ptr).pending_paste {
-                match pending.tick() {
-                    Ok(false) => {}
-                    result => {
-                        KillTimer(hwnd, PASTE_TIMER);
-                        (*ptr).pending_paste = None;
-                        if result.is_err() {
-                            notice(hwnd, paste::MANUAL);
+            Some(Timer::Record) => {
+                if let Err(err) = (*ptr).recorder.on_timer(hwnd) {
+                    show_error(hwnd, &err);
+                }
+                let _ = (*ptr).refresh(hwnd);
+            }
+            Some(Timer::Admin) => (*ptr).elevation_tick(hwnd),
+            Some(Timer::Paste) => {
+                if let Some(pending) = &(*ptr).pending_paste {
+                    match pending.tick() {
+                        Ok(false) => {}
+                        result => {
+                            KillTimer(hwnd, PASTE_TIMER);
+                            (*ptr).pending_paste = None;
+                            if result.is_err() {
+                                notice(hwnd, paste::MANUAL);
+                            }
                         }
                     }
+                } else {
+                    KillTimer(hwnd, PASTE_TIMER);
                 }
-            } else {
-                KillTimer(hwnd, PASTE_TIMER);
             }
-        }
-        WM_TIMER if w == AWAKE_TIMER => {
-            let resident = &mut *ptr;
-            if resident.awake.active() {
-                let result = resident.awake.tick().and_then(|_| resident.refresh(hwnd));
-                let first_error = result.is_err() && !resident.timer_error;
-                resident.timer_error = result.is_err();
-                if first_error {
-                    if let Err(err) = result {
+            Some(Timer::Awake) => {
+                let resident = &mut *ptr;
+                if resident.awake.active() {
+                    let result = resident.awake.tick().and_then(|_| resident.refresh(hwnd));
+                    let first_error = result.is_err() && !resident.timer_error;
+                    resident.timer_error = result.is_err();
+                    if first_error {
+                        if let Err(err) = result {
+                            show_error(hwnd, &err);
+                        }
+                    }
+                } else if (*ptr)
+                    .window
+                    .as_ref()
+                    .is_some_and(|window| window.visible())
+                {
+                    if let Err(err) = (*ptr).refresh(hwnd) {
                         show_error(hwnd, &err);
                     }
                 }
-            } else if (*ptr)
-                .window
-                .as_ref()
-                .is_some_and(|window| window.visible())
-            {
-                if let Err(err) = (*ptr).refresh(hwnd) {
-                    show_error(hwnd, &err);
-                }
             }
-        }
+            None => return DefWindowProcW(hwnd, msg, w, l),
+        },
         WM_CLOSE => {
             if (*ptr).busy {
                 return 0;
@@ -1154,35 +1207,24 @@ pub unsafe fn resident(arrival: Option<handoff::Arrival>, normal_autostart: bool
         return Err("无法启动唤醒计时器。".into());
     }
     let mut n = icon(hwnd, &(*ptr).awake);
-    let failed = [
-        (resident.config.shortcut, "区域截图"),
-        (resident.config.search_shortcut, "灵键搜索"),
-        (resident.config.launcher_shortcut, "灵键键盘"),
-        (resident.config.record_shortcut, "屏幕录制"),
-    ]
-    .into_iter()
-    .zip(resident.hotkey.ids)
-    .filter_map(|((shortcut, title), id)| (shortcut.is_some() && id == 0).then_some(title))
-    .collect::<Vec<_>>();
-    if !failed.is_empty() {
+    let warning = resident.hotkey_warning();
+    if let Some(warning) = &warning {
         n.uFlags |= NIF_INFO;
         let title = wide(TITLE);
-        let description = wide(&format!(
-            "{}热键已被占用，可在设置中更改。",
-            failed.join("、")
-        ));
+        let description = wide(warning);
         n.szInfoTitle[..title.len()].copy_from_slice(&title);
-        n.szInfo[..description.len()].copy_from_slice(&description);
+        let len = description.len().min(n.szInfo.len() - 1);
+        n.szInfo[..len].copy_from_slice(&description[..len]);
     }
     if !add_icon(&mut n) {
         DestroyWindow(hwnd);
         return Err("添加通知区域图标失败。".into());
     }
     if let Some(arrival) = arrival.as_ref() {
-        let result = if failed.is_empty() {
+        let result = if warning.is_none() {
             complete_elevation(arrival, &mut resident.config)
         } else {
-            Err("新实例无法注册全部全局热键。".into())
+            Err(format!("新实例无法注册全部全局热键。{}", warning.unwrap()))
         };
         if let Err(error) = result {
             DestroyWindow(hwnd);
