@@ -1,9 +1,10 @@
 use super::{
     codec::{pixels, Entry, Kind},
-    history_actions::{action_buttons, default_filename, status_color, Hit},
     cone::Hover,
-    monitor,
-    service::{self, Library, Preview},
+    history_actions::{
+        action_buttons, default_filename, status_color, Hit, PasteRequest, PasteRequests,
+    },
+    service::{self, EntryKey, Library, Preview, StoreData, StoreReply},
     store::{self, Row},
 };
 use crate::{
@@ -22,6 +23,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     io::Write,
+    rc::Rc,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -52,12 +54,23 @@ const RED: u32 = 0xFFB4453A;
 const RED_BG: u32 = 0xFFF0D8D4;
 
 type Reply<T> = mpsc::Receiver<Result<T>>;
-type Paste = Box<dyn Fn(u32, &mut Form) -> Result<()>>;
+type Paste = Rc<dyn Fn(u32, &mut Form) -> Result<()>>;
 
 enum PendingSave {
-    Reading(Reply<Entry>),
+    Reading(StoreReply<Entry>),
     Dialog,
 }
+
+enum CopyStage {
+    Reading(StoreReply<Entry>),
+    Writing(Reply<u32>),
+}
+
+struct PendingCopy {
+    paste: Option<PasteRequest<Paste>>,
+    stage: CopyStage,
+}
+
 const FILTERS: [(Option<Kind>, &str); 6] = [
     (None, "全部"),
     (Some(Kind::Text), "文本"),
@@ -128,18 +141,19 @@ struct View {
     preview_hover: Hover,
     offset: usize,
     wheel: i32,
-    selected: Option<u64>,
+    store_id: u64,
+    selected: Option<EntryKey>,
     rows: Vec<Row>,
     version: u64,
     request: u64,
     query_at: Option<Instant>,
-    query: Option<(u64, Reply<Vec<Row>>)>,
-    detail: Option<(u64, Reply<Preview>)>,
-    preview: Option<pixels::Image>,
-    thumbnails: VecDeque<(u64, Option<pixels::Image>)>,
-    thumb_jobs: Vec<(u64, Reply<Option<pixels::Image>>)>,
-    copy: Option<(bool, Reply<Entry>)>,
-    written: Option<(bool, Reply<u32>)>,
+    query: Option<(u64, StoreReply<Vec<Row>>)>,
+    detail: Option<(EntryKey, StoreReply<Preview>)>,
+    preview: Option<(EntryKey, pixels::Image)>,
+    thumbnails: VecDeque<(EntryKey, Option<pixels::Image>)>,
+    thumb_jobs: Vec<(EntryKey, StoreReply<Option<pixels::Image>>)>,
+    paste_requests: PasteRequests,
+    copy: Option<PendingCopy>,
     save: Option<PendingSave>,
     status: String,
 }
@@ -291,8 +305,8 @@ fn receive<T>(receiver: &Reply<T>) -> Option<Result<T>> {
     }
 }
 
-unsafe fn save_image(hwnd: HWND, entry: Entry) -> Result<bool> {
-    if entry.kind != Kind::Image {
+unsafe fn save_image(hwnd: HWND, library: &Library, entry: StoreData<Entry>) -> Result<bool> {
+    if entry.value.kind != Kind::Image {
         return Err("选中的记录已不是图片。".into());
     }
     let mut time = zeroed();
@@ -326,6 +340,7 @@ unsafe fn save_image(hwnd: HWND, entry: Entry) -> Result<bool> {
             Err(format!("无法打开保存窗口（{error}）。"))
         };
     }
+    let entry = entry.into_current(library.snapshot().store_id)?;
     let end = name.iter().position(|&v| v == 0).unwrap_or(name.len());
     let path = PathBuf::from(OsString::from_wide(&name[..end]));
     let dir = path.parent().ok_or("保存路径无效。")?;
@@ -398,7 +413,7 @@ impl View {
             Some(Hit::Row(index) | Hit::Star(index)) => Some(index),
             _ => None,
         };
-        let current = self.rows.iter().position(|row| Some(row.id) == self.selected);
+        let current = self.selected_index();
         let d = self.form.dpi;
         let edge = [(px(336, d), px(80, d)), (px(336, d), px(456, d))];
         let deadline = self.preview_hover.deadline();
@@ -428,7 +443,7 @@ impl View {
     }
 
     unsafe fn pick(&mut self, index: usize, force: bool) -> Result<()> {
-        let id = self.rows.get(index).map(|r| r.id);
+        let id = self.rows.get(index).map(|r| (self.store_id, r.id));
         if self.selected == id && !force {
             return Ok(());
         }
@@ -447,12 +462,18 @@ impl View {
     }
 
     fn selected_row(&self) -> Option<&Row> {
-        self.rows.iter().find(|row| Some(row.id) == self.selected)
+        self.selected_index().map(|index| &self.rows[index])
     }
 
-    unsafe fn show_detail(&mut self, preview: Preview) {
+    fn selected_index(&self) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| self.selected == Some((self.store_id, row.id)))
+    }
+
+    unsafe fn show_detail(&mut self, key: EntryKey, preview: Preview) {
         match preview {
-            Preview::Image(image) => self.preview = Some(image),
+            Preview::Image(image) => self.preview = Some((key, image)),
             Preview::Text(text) => {
                 self.form.set(DETAIL, &text);
                 ShowWindow(GetDlgItem(self.form.hwnd, DETAIL), SW_SHOW);
@@ -462,23 +483,25 @@ impl View {
     }
 
     fn start_copy(&mut self, paste: bool) -> Result<()> {
-        if self.copy.is_some() || self.written.is_some() || self.save.is_some() {
+        if self.copy.is_some() || self.save.is_some() {
             return Ok(());
         }
         if let Some(id) = self.selected {
-            self.copy = Some((paste, self.library.detail(id)?));
+            let stage = CopyStage::Reading(self.library.detail(id)?);
+            let paste = paste.then(|| self.paste_requests.capture(self.paste.clone()));
+            self.copy = Some(PendingCopy { paste, stage });
         }
         Ok(())
     }
 
     fn start_save(&mut self) -> Result<()> {
-        if self.copy.is_some() || self.written.is_some() || self.save.is_some() {
+        if self.copy.is_some() || self.save.is_some() {
             return Ok(());
         }
         if let Some(row) = self.selected_row().filter(|row| row.kind == Kind::Image) {
             self.save = Some(PendingSave::Reading(
                 self.library
-                    .detail(row.id)
+                    .detail((self.store_id, row.id))
                     .map_err(|e| format!("无法读取历史图片：{e}"))?,
             ));
         }
@@ -488,6 +511,21 @@ impl View {
     unsafe fn tick(&mut self) -> Result<bool> {
         let current = self.library.snapshot();
         let mut paint = false;
+        if self.store_id != current.store_id {
+            self.store_id = current.store_id;
+            self.rows.clear();
+            self.cancel_hover();
+            self.hover = None;
+            self.thumbnails.clear();
+            self.thumb_jobs.clear();
+            self.paste_requests.cancel();
+            self.copy = None;
+            if matches!(self.save, Some(PendingSave::Reading(_))) {
+                self.save = None;
+            }
+            self.pick(0, true)?;
+            self.form.set(DETAIL, "");
+        }
         if self.version != current.generation {
             self.version = current.generation;
             self.status = current.note.clone();
@@ -510,13 +548,9 @@ impl View {
             self.query = None;
             if request == self.request {
                 self.cancel_hover();
-                self.rows = result?;
+                self.rows = result?.into_current(self.store_id)?;
                 self.offset = self.offset.min(self.rows.len().saturating_sub(7));
-                let index = self
-                    .rows
-                    .iter()
-                    .position(|r| Some(r.id) == self.selected)
-                    .unwrap_or(0);
+                let index = self.selected_index().unwrap_or(0);
                 self.pick(index, false)?;
                 paint = true;
             }
@@ -528,7 +562,7 @@ impl View {
         {
             self.detail = None;
             if Some(id) == self.selected {
-                self.show_detail(result?);
+                self.show_detail(id, result?.into_current(self.store_id)?);
                 paint = true;
             }
         }
@@ -537,7 +571,8 @@ impl View {
             if let Some(result) = receive(receiver) {
                 let id = *id;
                 self.thumb_jobs.swap_remove(i);
-                self.thumbnails.push_front((id, result?));
+                self.thumbnails
+                    .push_front((id, result?.into_current(self.store_id)?));
                 self.thumbnails.truncate(32);
                 paint = true;
             }
@@ -552,37 +587,35 @@ impl View {
             if self.thumb_jobs.len() >= 7 {
                 break;
             }
-            if !self.thumbnails.iter().any(|(id, _)| *id == row.id)
-                && !self.thumb_jobs.iter().any(|(id, _)| *id == row.id)
+            let key = (self.store_id, row.id);
+            if !self.thumbnails.iter().any(|(id, _)| *id == key)
+                && !self.thumb_jobs.iter().any(|(id, _)| *id == key)
             {
-                self.thumb_jobs
-                    .push((row.id, self.library.thumbnail(row.id)?));
+                self.thumb_jobs.push((key, self.library.thumbnail(key)?));
             }
         }
-        if let Some((paste, result)) = self
-            .copy
-            .as_ref()
-            .and_then(|(p, r)| receive(r).map(|v| (*p, v)))
-        {
-            self.copy = None;
-            let (send, recv) = mpsc::channel();
-            monitor::write_entry(result?, move |result| {
-                let _ = send.send(result);
-            })?;
-            self.written = Some((paste, recv));
-        }
-        if let Some((paste, result)) = self
-            .written
-            .as_ref()
-            .and_then(|(p, r)| receive(r).map(|v| (*p, v)))
-        {
-            self.written = None;
-            let seq = result.map_err(|e| format!("复制失败：{e}"))?;
-            self.status = "已复制".into();
-            if paste {
-                (self.paste)(seq, &mut self.form)?;
+        if let Some(mut copy) = self.copy.take() {
+            match &copy.stage {
+                CopyStage::Reading(reply) => {
+                    if let Some(result) = receive(reply) {
+                        copy.stage = CopyStage::Writing(self.library.replay(result?)?);
+                    }
+                    self.copy = Some(copy);
+                }
+                CopyStage::Writing(reply) => {
+                    if let Some(result) = receive(reply) {
+                        let seq = result.map_err(|e| format!("复制失败：{e}"))?;
+                        self.status = "已复制".into();
+                        if let Some(paste) = copy.paste.and_then(|p| self.paste_requests.resolve(p))
+                        {
+                            paste(seq, &mut self.form)?;
+                        }
+                        paint = true;
+                    } else {
+                        self.copy = Some(copy);
+                    }
+                }
             }
-            paint = true;
         }
         Ok(paint)
     }
@@ -628,18 +661,22 @@ impl View {
         let hwnd = self.form.hwnd;
         match hit {
             Hit::Min => {
+                self.paste_requests.cancel();
                 ShowWindow(hwnd, SW_MINIMIZE);
                 self.form.sync(Some(false))?;
             }
             Hit::Close => {
+                self.paste_requests.cancel();
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             Hit::Filter(i) => {
+                self.paste_requests.cancel();
                 self.filter = i;
                 self.offset = 0;
                 self.queue_query(0);
             }
             Hit::Stars => {
+                self.paste_requests.cancel();
                 self.starred = !self.starred;
                 self.offset = 0;
                 self.queue_query(0);
@@ -651,7 +688,7 @@ impl View {
                 self.pick(i, false)?;
                 self.start_copy(true)?;
             }
-            Hit::Star(i) => self.library.star(self.rows[i].id)?,
+            Hit::Star(i) => self.library.star((self.store_id, self.rows[i].id))?,
             Hit::Paste => self.start_copy(true)?,
             Hit::Copy => self.start_copy(false)?,
             Hit::SaveAs => self.start_save()?,
@@ -665,8 +702,9 @@ impl View {
                     self.library.delete(id)?;
                 }
             }
-            Hit::Clear => self.library.clear()?,
+            Hit::Clear => self.library.clear(self.store_id)?,
             Hit::Settings => {
+                self.paste_requests.cancel();
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 (self.settings)();
             }
@@ -696,7 +734,11 @@ impl View {
         let text_at = |r: Area, text_value: &str, ink, size, bold, center| {
             text(s, r, text_value, ink, size, bold, center, d)
         };
-        if let Some(im) = &self.preview {
+        if let Some((_, im)) = self
+            .preview
+            .as_ref()
+            .filter(|(key, _)| Some(*key) == self.selected)
+        {
             image(s, a(348, 104, 368, 240), im);
         }
         let selected_row = self.selected_row();
@@ -751,7 +793,8 @@ impl View {
         }
         for (i, row) in self.rows.iter().enumerate().skip(self.offset).take(7) {
             let y = 80 + (i - self.offset) as i32 * 56;
-            let selected = self.selected == Some(row.id);
+            let key = (self.store_id, row.id);
+            let selected = self.selected == Some(key);
             if selected || matches!(self.hover, Some(Hit::Row(n) | Hit::Star(n)) if n == i) {
                 box_at(
                     a(16, y, 303, 56),
@@ -789,7 +832,7 @@ impl View {
                     row,
                     self.thumbnails
                         .iter()
-                        .find(|(id, _)| *id == row.id)
+                        .find(|(id, _)| *id == key)
                         .and_then(|(_, im)| im.as_ref()),
                 );
             }
@@ -978,6 +1021,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         return DefWindowProcW(hwnd, msg, w, l);
     }
     if msg == WM_CLOSE {
+        let Ok(mut view) = (*ptr).try_borrow_mut() else {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        };
+        view.paste_requests.cancel();
+        drop(view);
         KillTimer(hwnd, CLOCK);
         DestroyWindow(hwnd);
         return 0;
@@ -1004,6 +1053,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             return HTCLIENT as isize;
         }
         WM_COMMAND if w as u16 as i32 == SEARCH && (w >> 16) as u32 == EN_CHANGE => {
+            view.paste_requests.cancel();
             view.search = view.form.get(SEARCH);
             view.offset = 0;
             view.queue_query(100);
@@ -1070,10 +1120,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 && !view.search.is_empty()
             {
                 view.search.clear();
+                view.paste_requests.cancel();
                 view.form.set(SEARCH, "");
                 view.queue_query(0);
             } else if w == VK_ESCAPE as usize {
                 if l as HWND == GetDlgItem(hwnd, SEARCH) {
+                    view.paste_requests.cancel();
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 } else {
                     view.list_focus = true;
@@ -1088,6 +1140,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_KEYDOWN if save_key(w) && l & (1 << 30) == 0 => view.start_save(),
         WM_KEYDOWN => {
             if w == VK_ESCAPE as usize {
+                view.paste_requests.cancel();
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 return 0;
             }
@@ -1113,11 +1166,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             {
                 return 0;
             }
-            let idx = view
-                .rows
-                .iter()
-                .position(|r| Some(r.id) == view.selected)
-                .unwrap_or(0);
+            let idx = view.selected_index().unwrap_or(0);
             match w as u16 {
                 VK_UP => view.keyboard_pick(idx.saturating_sub(1)),
                 VK_DOWN => {
@@ -1155,11 +1204,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             if focused > 0 {
                 SetFocus(GetDlgItem(hwnd, focused));
             }
-            let idx = view
-                .rows
-                .iter()
-                .position(|r| Some(r.id) == view.selected)
-                .unwrap_or(0);
+            let idx = view.selected_index().unwrap_or(0);
             view.pick(idx, true).and_then(|_| view.form.sync(None))
         }
         WM_WINDOWPOSCHANGED | WM_SHOWWINDOW | WM_SIZE => {
@@ -1177,14 +1222,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
         }
         WM_TIMER if w == CLOCK => {
+            let tick = view.tick();
             if let Some(PendingSave::Reading(reply)) = &view.save {
                 if let Some(entry) = receive(reply) {
                     view.save = Some(PendingSave::Dialog);
+                    let library = view.library.clone();
                     // The common dialog dispatches messages to its owner on this thread.
                     drop(view);
                     let saved = entry
                         .map_err(|e| format!("无法读取历史图片：{e}"))
-                        .and_then(|entry| save_image(hwnd, entry));
+                        .and_then(|entry| save_image(hwnd, &library, entry));
                     let current = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<View>;
                     if current == ptr {
                         let mut view = (*current).borrow_mut();
@@ -1199,7 +1246,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     return 0;
                 }
             }
-            let tick = view.tick();
             // Paste may hide the host even if restoring the target subsequently fails.
             if !matches!(view.save, Some(PendingSave::Dialog)) && IsWindowVisible(hwnd) == 0 {
                 drop(view);
@@ -1245,7 +1291,7 @@ pub(crate) unsafe fn busy() -> bool {
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<View>;
     (*ptr).try_borrow().map_or(true, |view| {
-        view.copy.is_some() || view.written.is_some() || view.save.is_some()
+        view.copy.is_some() || view.save.is_some()
     })
 }
 
@@ -1259,9 +1305,12 @@ pub unsafe fn show(
     let current = HISTORY.with(|slot| slot.get());
     if !current.is_null() {
         let ptr = GetWindowLongPtrW(current, GWLP_USERDATA) as *mut RefCell<View>;
-        if let Ok(mut view) = (*ptr).try_borrow_mut() {
-            view.paste = Box::new(paste);
-        }
+        let mut view = (*ptr)
+            .try_borrow_mut()
+            .map_err(|_| "剪贴板历史窗口正忙。")?;
+        view.paste_requests.cancel();
+        view.paste = Rc::new(paste);
+        drop(view);
         ShowWindow(current, SW_RESTORE);
         SetForegroundWindow(current);
         return Ok(());
@@ -1318,7 +1367,7 @@ pub unsafe fn show(
         painting,
         library,
         settings: Box::new(settings),
-        paste: Box::new(paste),
+        paste: Rc::new(paste),
         brushes: [WHITE, NEUTRAL].map(|color| CreateSolidBrush(colorref(color))),
         search: String::new(),
         filter: 0,
@@ -1328,6 +1377,7 @@ pub unsafe fn show(
         preview_hover: Hover::default(),
         offset: 0,
         wheel: 0,
+        store_id: 0,
         selected: None,
         rows: Vec::new(),
         version: 0,
@@ -1338,8 +1388,8 @@ pub unsafe fn show(
         preview: None,
         thumbnails: VecDeque::new(),
         thumb_jobs: Vec::new(),
+        paste_requests: PasteRequests::default(),
         copy: None,
-        written: None,
         save: None,
         status: String::new(),
     };

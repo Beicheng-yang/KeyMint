@@ -9,8 +9,7 @@ use crate::{
     tools::{
         clipboard::{
             codec::Entry,
-            monitor,
-            service::{self, Library, Snapshot},
+            service::{self, Library, Snapshot, StoreReply},
             window as history,
         },
         record::{RecordPhase, RecordStatus},
@@ -96,7 +95,7 @@ struct View {
     tab_start: Instant,
     library: Library,
     clipboard: Arc<Snapshot>,
-    clip_read: Option<(u64, mpsc::Receiver<Result<Entry>>)>,
+    clip_read: Option<(u64, StoreReply<Entry>)>,
     clip_write: Option<(u64, mpsc::Receiver<Result<u32>>)>,
     clip_feedback: Option<(u64, Instant, bool)>,
     expired: bool,
@@ -159,6 +158,12 @@ impl View {
     fn clipboard_tick(&mut self) -> bool {
         let snapshot = self.library.snapshot();
         let mut dirty = snapshot.generation != self.clipboard.generation;
+        if snapshot.store_id != self.clipboard.store_id {
+            self.clip_read = None;
+            self.clip_write = None;
+            self.clip_feedback = None;
+            self.down = None;
+        }
         if dirty {
             self.clipboard = snapshot;
         }
@@ -168,13 +173,8 @@ impl View {
             .and_then(|(id, r)| receive(r).map(|v| (*id, v)))
         {
             self.clip_read = None;
-            let (tx, rx) = mpsc::channel();
-            match result.and_then(|entry| {
-                monitor::write_entry(entry, move |result| {
-                    let _ = tx.send(result);
-                })
-            }) {
-                Ok(()) => self.clip_write = Some((id, rx)),
+            match result.and_then(|entry| self.library.replay(entry)) {
+                Ok(reply) => self.clip_write = Some((id, reply)),
                 Err(error) => {
                     eprintln!("{error}");
                     self.feedback(id, false);
@@ -899,14 +899,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 Some(Hit::History) => tray::post(owner, Action::Clipboard),
                 Some(Hit::Star(id)) => {
-                    if let Err(error) = cell.borrow().library.star(id) {
+                    let v = cell.borrow();
+                    if let Err(error) = v.library.star((v.clipboard.store_id, id)) {
                         show_error(hwnd, &error);
                     }
                 }
                 Some(Hit::Clip(id)) => {
                     let mut v = cell.borrow_mut();
                     if v.clip_read.is_none() && v.clip_write.is_none() {
-                        match v.library.detail(id) {
+                        match v.library.detail((v.clipboard.store_id, id)) {
                             Ok(recv) => v.clip_read = Some((id, recv)),
                             Err(error) => {
                                 eprintln!("{error}");

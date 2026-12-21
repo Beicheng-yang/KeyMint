@@ -16,7 +16,10 @@ use crate::{
         win::*,
     },
     panel_layout::KEYS,
-    tools::{clipboard::service, ocr},
+    tools::{
+        clipboard::{service, window as history},
+        ocr,
+    },
     ui::{
         controls::*,
         form::{self, Form},
@@ -740,6 +743,10 @@ impl Settings {
         let mut next = (*self.app).config.clone();
         change(&mut next);
         if next != (*self.app).config {
+            if next.clipboard_dir != (*self.app).config.clipboard_dir {
+                history::close();
+                (*self.app).cancel_paste(self.owner);
+            }
             (*self.app).clipboard.configure(next.clone())?;
             (*self.app).config = next;
         }
@@ -973,7 +980,10 @@ impl Settings {
             id if (RULE_KEY..RULE_KEY + 3).contains(&id) => {
                 self.rule_key.set(PasteKey::ALL[(id - RULE_KEY) as usize]);
             }
-            CLIP_CLEAR => (*self.app).clipboard.clear()?,
+            CLIP_CLEAR => {
+                let library = &(*self.app).clipboard;
+                library.clear(library.snapshot().store_id)?;
+            }
             SKIP => self.clipboard_change(hwnd, |cfg| {
                 cfg.clipboard_skip_starred = !cfg.clipboard_skip_starred
             })?,

@@ -1,4 +1,5 @@
 use super::codec::{self, pixels, Entry, Kind};
+use super::receipt;
 use crate::core::win::*;
 use std::{
     sync::{
@@ -35,6 +36,7 @@ struct Client {
 }
 static CLIENT: OnceLock<Client> = OnceLock::new();
 static SELF_SEQUENCE: AtomicU64 = AtomicU64::new(u64::MAX);
+static WRITE_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 struct Formats {
     own: u32,
@@ -329,8 +331,9 @@ unsafe fn drop_paths(bytes: &[u8]) -> Option<String> {
 
 unsafe fn read(owner: HWND, fmt: &Formats, notice: Notice, max: usize) -> Option<(Entry, String)> {
     let guard = open(owner, Some(notice.sequence)).ok()?;
+    let source = GetClipboardOwner();
     if codec::excluded(
-        IsClipboardFormatAvailable(fmt.own) != 0,
+        source == owner,
         IsClipboardFormatAvailable(fmt.exclude) != 0 || IsClipboardFormatAvailable(fmt.ignore) != 0,
         (IsClipboardFormatAvailable(fmt.history) != 0).then(|| {
             data(fmt.history, 4096, |b| {
@@ -338,11 +341,6 @@ unsafe fn read(owner: HWND, fmt: &Formats, notice: Notice, max: usize) -> Option
             })
         }),
     ) {
-        return None;
-    }
-    let source = GetClipboardOwner();
-    // Skip writes owned by our clipboard worker window; native edit copies from users are allowed.
-    if source == owner {
         return None;
     }
     let formats = if IsClipboardFormatAvailable(DROP) != 0 {
@@ -442,7 +440,8 @@ impl Drop for Global {
 }
 
 unsafe fn write(owner: HWND, own: u32, format: u32, bytes: &[u8]) -> Result<u32> {
-    let marker = Global::new(&[1])?;
+    let token = WRITE_TOKEN.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+    let marker = Global::new(&token)?;
     let asset = Global::new(bytes)?;
     let guard = open(owner, None)?;
     if EmptyClipboard() == 0 {
@@ -450,11 +449,20 @@ unsafe fn write(owner: HWND, own: u32, format: u32, bytes: &[u8]) -> Result<u32>
     }
     marker.transfer(own)?;
     asset.transfer(format)?;
-    SELF_SEQUENCE.store(GetClipboardSequenceNumber() as u64, Ordering::Release);
+    let seq_locked = GetClipboardSequenceNumber();
     guard.close()?;
-    let sequence = GetClipboardSequenceNumber();
-    SELF_SEQUENCE.store(sequence as u64, Ordering::Release);
-    Ok(sequence)
+    let seq_after = GetClipboardSequenceNumber();
+    receipt::confirm(&SELF_SEQUENCE, seq_locked, seq_after, token, || {
+        let guard = open(owner, Some(seq_after)).ok()?;
+        if GetClipboardOwner() != owner {
+            return None;
+        }
+        // GlobalAlloc may round the allocation up beyond the eight token bytes.
+        let actual = data(own, 4096, |bytes| bytes.get(..token.len())?.try_into().ok())?;
+        let verified = GetClipboardSequenceNumber();
+        guard.close().ok()?;
+        (GetClipboardSequenceNumber() == verified).then_some((verified, actual))
+    })
 }
 
 fn enqueue(

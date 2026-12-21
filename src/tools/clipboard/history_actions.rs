@@ -1,5 +1,31 @@
 use super::codec::Kind;
 
+#[derive(Default)]
+pub(super) struct PasteRequests(u64);
+
+pub(super) struct PasteRequest<T> {
+    request_id: u64,
+    target: T,
+}
+
+impl PasteRequests {
+    pub fn cancel(&mut self) {
+        self.0 = self.0.wrapping_add(1);
+    }
+
+    pub fn capture<T>(&mut self, target: T) -> PasteRequest<T> {
+        self.cancel();
+        PasteRequest {
+            request_id: self.0,
+            target,
+        }
+    }
+
+    pub fn resolve<T>(&self, request: PasteRequest<T>) -> Option<T> {
+        (self.0 == request.request_id).then_some(request.target)
+    }
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Hit {
@@ -52,6 +78,16 @@ pub(super) fn status_color(status: &str, teal: u32, red: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relaunch_cancels_late_paste_to_either_target() {
+        let mut requests = PasteRequests::default();
+        let old = requests.capture("window A");
+        requests.cancel();
+        let current = requests.capture("window B");
+        assert_eq!(requests.resolve(old), None);
+        assert_eq!(requests.resolve(current), Some("window B"));
+    }
 
     #[test]
     fn history_actions_fit_with_and_without_save_as() {

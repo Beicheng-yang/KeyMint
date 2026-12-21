@@ -119,6 +119,12 @@ enum Elevation {
 }
 
 impl Resident {
+    pub(crate) unsafe fn cancel_paste(&mut self, hwnd: HWND) {
+        if self.pending_paste.take().is_some() {
+            KillTimer(hwnd, PASTE_TIMER);
+        }
+    }
+
     fn can_elevate(&self) -> bool {
         !self.busy && !self.recorder.is_active() && self.pending_paste.is_none()
             && !ocr::busy() && !ocr::editing() && self.hotkey.recording.is_null()
@@ -635,6 +641,7 @@ unsafe fn dispatch(hwnd: HWND, action: Action, from_search: bool) -> Result<()> 
         }
         Action::Record | Action::Settings | Action::ClipboardSettings => unreachable!(),
         Action::Clipboard => {
+            (*ptr).cancel_paste(hwnd);
             let target = (*ptr).clipboard_target;
             let anchor = target.map_or(anchor, paste::Target::window);
             history::show(

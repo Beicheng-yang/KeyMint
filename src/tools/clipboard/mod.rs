@@ -9,7 +9,10 @@ mod keystroke;
 pub mod monitor;
 #[cfg(windows)]
 pub mod paste;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+mod receipt;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub mod service;
 pub mod store;
 #[cfg(windows)]

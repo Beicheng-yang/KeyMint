@@ -14,7 +14,7 @@ const TXN: &str = "transaction.bin";
 const MAX_INDEX: u64 = 128 * 1024 * 1024;
 const FULL: &str = "收藏已占满空间，请增大上限或取消部分收藏。";
 const RECLAIM: &str = "部分历史资产回收失败，仍计入已用空间。";
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub type Result<T> = std::result::Result<T, String>;
 
 fn invalid() -> io::Error {

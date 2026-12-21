@@ -14,6 +14,7 @@ use std::{
 
 #[derive(Default)]
 pub struct Snapshot {
+    pub store_id: u64,
     pub generation: u64,
     pub used_bytes: u64,
     pub limit_bytes: u64,
@@ -27,6 +28,28 @@ pub enum Preview {
     Image(pixels::Image),
     Text(String),
     Color,
+}
+
+pub type EntryKey = (u64, u64);
+pub type StoreReply<T> = mpsc::Receiver<Result<StoreData<T>>>;
+
+pub struct StoreData<T> {
+    pub store_id: u64,
+    pub value: T,
+}
+
+impl<T> StoreData<T> {
+    pub fn into_current(self, store_id: u64) -> Result<T> {
+        require_store(store_id, self.store_id)?;
+        Ok(self.value)
+    }
+}
+
+fn require_store(current: u64, requested: u64) -> Result<()> {
+    if current != requested {
+        return Err("剪贴板历史库已切换。".into());
+    }
+    Ok(())
 }
 
 pub fn space(used: u64, limit: u64) -> String {
@@ -50,6 +73,7 @@ type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 
 struct Worker {
     store: Store,
+    store_id: u64,
     base: PathBuf,
     capacity: Arc<AtomicU64>,
     snapshot: Arc<Mutex<Arc<Snapshot>>>,
@@ -72,6 +96,12 @@ fn sorted(mut rows: Vec<Row>) -> Vec<Row> {
 }
 
 impl Worker {
+    fn replace_store(&mut self, store: Store, base: PathBuf) {
+        self.store = store;
+        self.base = base;
+        self.store_id += 1;
+    }
+
     fn publish(&mut self) {
         self.generation += 1;
         let store = &self.store;
@@ -88,6 +118,7 @@ impl Worker {
             recent.push((row, thumb));
         }
         *self.snapshot.lock().unwrap() = Arc::new(Snapshot {
+            store_id: self.store_id,
             generation: self.generation,
             used_bytes: store.used(),
             limit_bytes: store.limit,
@@ -140,6 +171,7 @@ impl Library {
                         .map_err(|e| e.to_string())?;
                     Ok(Worker {
                         store,
+                        store_id: 1,
                         base,
                         capacity,
                         snapshot: output,
@@ -202,7 +234,7 @@ impl Library {
         filter: Option<Kind>,
         starred: bool,
         search: String,
-    ) -> Result<mpsc::Receiver<Result<Vec<Row>>>> {
+    ) -> Result<StoreReply<Vec<Row>>> {
         self.call(move |worker| {
             let query = search.trim().to_lowercase();
             let mut result = Vec::new();
@@ -227,17 +259,34 @@ impl Library {
                     result.push(row.clone());
                 }
             }
-            Ok(sorted(result))
+            Ok(StoreData {
+                store_id: worker.store_id,
+                value: sorted(result),
+            })
         })
     }
 
-    pub fn detail(&self, id: u64) -> Result<mpsc::Receiver<Result<Entry>>> {
-        self.call(move |worker| read_entry(&worker.store, id))
+    fn read<T: Send + 'static>(
+        &self,
+        (store_id, id): EntryKey,
+        read: impl FnOnce(&Store, u64) -> Result<T> + Send + 'static,
+    ) -> Result<StoreReply<T>> {
+        self.call(move |worker| {
+            require_store(worker.store_id, store_id)?;
+            Ok(StoreData {
+                store_id,
+                value: read(&worker.store, id)?,
+            })
+        })
     }
 
-    pub fn preview(&self, id: u64) -> Result<mpsc::Receiver<Result<Preview>>> {
-        self.call(move |worker| {
-            let entry = read_entry(&worker.store, id)?;
+    pub fn detail(&self, key: EntryKey) -> Result<StoreReply<Entry>> {
+        self.read(key, read_entry)
+    }
+
+    pub fn preview(&self, key: EntryKey) -> Result<StoreReply<Preview>> {
+        self.read(key, |store, id| {
+            let entry = read_entry(store, id)?;
             let preview = match entry.kind {
                 Kind::Image => {
                     let image = pixels::decode_png(&entry.main).ok_or("无法解码历史图片。")?;
@@ -260,9 +309,8 @@ impl Library {
         })
     }
 
-    pub fn thumbnail(&self, id: u64) -> Result<mpsc::Receiver<Result<Option<pixels::Image>>>> {
-        self.call(move |worker| {
-            let store = &worker.store;
+    pub fn thumbnail(&self, key: EntryKey) -> Result<StoreReply<Option<pixels::Image>>> {
+        self.read(key, |store, id| {
             let Some(row) = store.rows().iter().find(|row| row.id == id) else {
                 return Ok(None);
             };
@@ -273,11 +321,33 @@ impl Library {
         })
     }
 
+    #[cfg(windows)]
+    pub fn replay(&self, entry: StoreData<Entry>) -> Result<mpsc::Receiver<Result<u32>>> {
+        let (send, recv) = mpsc::channel();
+        self.job(move |worker| {
+            let done = send.clone();
+            let result = entry.into_current(worker.store_id).and_then(|entry| {
+                super::monitor::write_entry(entry, move |result| {
+                    let _ = done.send(result);
+                })
+            });
+            if let Err(error) = result {
+                let _ = send.send(Err(error));
+            }
+        })?;
+        Ok(recv)
+    }
+
     fn mutate(
         &self,
+        store_id: u64,
         operation: impl FnOnce(&mut Store) -> std::io::Result<()> + Send + 'static,
     ) -> Result<()> {
         self.job(move |worker| {
+            if let Err(error) = require_store(worker.store_id, store_id) {
+                eprintln!("{error}");
+                return;
+            }
             if let Err(error) = operation(&mut worker.store) {
                 worker.store.note = format!("无法更新剪贴板历史：{error}");
             }
@@ -285,21 +355,22 @@ impl Library {
         })
     }
 
-    pub fn star(&self, id: u64) -> Result<()> {
-        self.mutate(move |s| s.star(id))
+    pub fn star(&self, (store_id, id): EntryKey) -> Result<()> {
+        self.mutate(store_id, move |s| s.star(id))
     }
 
     pub(crate) fn drain(&self, timeout: std::time::Duration) -> Result<()> {
         self.call(|_| Ok(()))?.recv_timeout(timeout)
             .map_err(|_| "等待剪贴板历史保存超时。")?
     }
-    pub fn delete(&self, id: u64) -> Result<()> {
-        self.mutate(move |s| s.delete([id].into()))
+    pub fn delete(&self, (store_id, id): EntryKey) -> Result<()> {
+        self.mutate(store_id, move |s| s.delete([id].into()))
     }
-    pub fn clear(&self) -> Result<()> {
-        self.mutate(Store::clear)
+    pub fn clear(&self, store_id: u64) -> Result<()> {
+        self.mutate(store_id, Store::clear)
     }
 
+    #[cfg(windows)]
     pub fn configure(&self, config: Config) -> Result<()> {
         self.call(move |worker| {
             let base = base(&config)?;
@@ -307,14 +378,15 @@ impl Library {
             let skip = config.clipboard_skip_starred;
             let changed_directory = base != worker.base;
             let replacement = if changed_directory {
+                // All replays submitted by this worker must finish before replacing its store.
+                super::monitor::drain(std::time::Duration::from_secs(2))?;
                 Some(Store::open(&base, limit, skip).map_err(|e| e.to_string())?)
             } else {
                 None
             };
             config.save()?;
             if let Some(store) = replacement {
-                worker.store = store;
-                worker.base = base;
+                worker.replace_store(store, base);
             }
             worker.capacity.store(limit, Ordering::Release);
             if let Err(error) = worker.store.resize(limit, skip) {
@@ -325,5 +397,88 @@ impl Library {
         })?
         .recv()
         .map_err(|_| "剪贴板存储线程已停止。")?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::codec::classify;
+    use super::*;
+    use std::{collections::HashMap, time::Duration};
+
+    #[test]
+    fn switching_libraries_isolates_equal_row_ids() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let limit = 1024;
+        let config = Config {
+            clipboard_dir: first
+                .path()
+                .canonicalize()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .into(),
+            ..Config::default()
+        };
+        let library = Library::start(&config, Arc::new(AtomicU64::new(limit))).unwrap();
+        library.ingest(classify("old text".into()), String::new());
+        library.drain(Duration::from_secs(2)).unwrap();
+        let first_key = (library.snapshot().store_id, 1);
+        let old_entry = library.detail(first_key).unwrap().recv().unwrap().unwrap();
+        let old_preview = library.preview(first_key).unwrap().recv().unwrap().unwrap();
+        let mut previews = HashMap::from([(first_key, old_preview)]);
+
+        let base = second.path().canonicalize().unwrap();
+        library
+            .call(move |worker| {
+                let store = Store::open(&base, limit, false).map_err(|e| e.to_string())?;
+                worker.replace_store(store, base);
+                worker.publish();
+                Ok(())
+            })
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap();
+        library.ingest(classify("new text".into()), String::new());
+        library.star(first_key).unwrap();
+        library.delete(first_key).unwrap();
+        assert!(library.detail(first_key).unwrap().recv().unwrap().is_err());
+        assert!(library
+            .call(move |worker| old_entry.into_current(worker.store_id))
+            .unwrap()
+            .recv()
+            .unwrap()
+            .is_err());
+
+        let snapshot = library.snapshot();
+        let rows = library
+            .query(None, false, String::new())
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.store_id, 2);
+        assert_eq!(rows.store_id, snapshot.store_id);
+        assert_eq!(rows.value.len(), 1);
+        assert!(!rows.value[0].starred);
+        let second_key = (rows.store_id, rows.value[0].id);
+        assert_eq!(second_key, (2, 1));
+        assert!(!previews.contains_key(&second_key));
+        assert!(previews
+            .remove(&first_key)
+            .unwrap()
+            .into_current(snapshot.store_id)
+            .is_err());
+        let preview = library
+            .preview(second_key)
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(preview.into_current(snapshot.store_id), Ok(Preview::Text(text)) if text == "new text")
+        );
     }
 }
