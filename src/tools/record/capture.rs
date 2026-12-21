@@ -256,11 +256,13 @@ impl CaptureControl {
     }
 
     pub fn set_paused(&self, paused: bool) {
+        let _guard = self.pause_lock.lock().unwrap();
         self.paused.store(paused, Ordering::Release);
         self.pause_cv.notify_all();
     }
 
     pub fn signal_stop(&self, abort: bool) {
+        let _guard = self.pause_lock.lock().unwrap();
         if abort {
             self.abort.store(true, Ordering::Release);
         }
@@ -269,11 +271,16 @@ impl CaptureControl {
     }
 
     pub fn wait_while_paused(&self) -> bool {
+        self.wait_before_sleep(|| {})
+    }
+
+    fn wait_before_sleep(&self, mut before_wait: impl FnMut()) -> bool {
         if !self.paused.load(Ordering::Acquire) {
             return !self.stop.load(Ordering::Acquire);
         }
         let mut guard = self.pause_lock.lock().unwrap();
         while self.paused.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire) {
+            before_wait();
             guard = self.pause_cv.wait(guard).unwrap();
         }
         !self.stop.load(Ordering::Acquire)
@@ -698,6 +705,63 @@ pub mod win_capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        sync::{mpsc, Arc, Barrier},
+        thread,
+        time::Duration,
+    };
+
+    fn wake_during_pause_check(update: fn(&CaptureControl), keeps_running: bool, abort: bool) {
+        let control = Arc::new(CaptureControl::new());
+        control.set_paused(true);
+        let barrier = Arc::new(Barrier::new(2));
+        let (done_tx, done_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        let waiter = thread::spawn({
+            let control = control.clone();
+            let barrier = barrier.clone();
+            move || {
+                let mut first_wait = true;
+                let running = control.wait_before_sleep(|| {
+                    if first_wait {
+                        first_wait = false;
+                        barrier.wait();
+                        assert_eq!(
+                            update_rx.recv_timeout(Duration::from_millis(30)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        );
+                        assert!(control.paused.load(Ordering::Acquire));
+                        assert!(!control.stop.load(Ordering::Acquire));
+                    }
+                });
+                done_tx.send(running).unwrap();
+            }
+        });
+        barrier.wait();
+        update(&control);
+        update_tx.send(()).unwrap();
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            keeps_running
+        );
+        waiter.join().unwrap();
+        assert_eq!(control.abort.load(Ordering::Acquire), abort);
+    }
+
+    #[test]
+    fn resume_wakes_capture_entering_pause_wait() {
+        wake_during_pause_check(|control| control.set_paused(false), true, false);
+    }
+
+    #[test]
+    fn stop_wakes_capture_entering_pause_wait() {
+        wake_during_pause_check(|control| control.signal_stop(false), false, false);
+    }
+
+    #[test]
+    fn cancel_wakes_capture_entering_pause_wait() {
+        wake_during_pause_check(|control| control.signal_stop(true), false, true);
+    }
 
     #[test]
     fn scale_bgra_preserves_uniform_colors_and_dimensions() {
