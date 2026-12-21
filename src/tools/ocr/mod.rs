@@ -199,6 +199,9 @@ fn recognize(engine: &Path, image: Vec<u8>, long: bool) -> Result<String> {
         elevated,
     };
     let work_dir = &work.path;
+    if elevated {
+        crate::app::security::create_capture_outputs(work_dir)?;
+    }
     // The OCR CLI uses narrow paths. A private working directory lets all arguments
     // stay ASCII even if the Windows username or installation path is Unicode.
     for model in MODELS {

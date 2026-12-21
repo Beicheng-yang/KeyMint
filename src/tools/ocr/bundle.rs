@@ -286,6 +286,48 @@ pub(super) fn cleanup() {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "run on Windows under both a normal and an elevated interactive token"]
+    fn cold_cache_and_capture_run_with_current_token() {
+        let elevated = unsafe { security::elevated().unwrap() };
+        let root = if elevated {
+            tempfile::tempdir_in(protected_root().unwrap()).unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        };
+        let mut image = Vec::new();
+        {
+            let mut png = png::Encoder::new(&mut image, 256, 128);
+            png.set_color(png::ColorType::Rgb);
+            png.write_header()
+                .unwrap()
+                .write_image_data(&vec![255; 256 * 128 * 3])
+                .unwrap();
+        }
+        let target = root.path().join("ocr-cache-test");
+        let active = prepare(&target).unwrap();
+        let result = check_protected(&target)
+            .and_then(|()| super::super::recognize(&target, image, false));
+        active.remove(&target, OcrDirectory::Cache, elevated).unwrap();
+        assert_eq!(result.unwrap(), "");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn publishes_staging_directory_and_reopens_its_activity_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("ocr-cache-test");
+        let _gate = cache_gate(root.path()).unwrap().unwrap();
+        extract(root.path(), &target, false).unwrap();
+
+        assert!(ready(&target).unwrap());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+        let active = ManagedOcr::open(&target).unwrap().unwrap();
+        assert!(!remove_ocr(&target, OcrDirectory::Cache, false).unwrap());
+        active.remove(&target, OcrDirectory::Cache, false).unwrap();
+        assert!(!target.exists());
+    }
+
+    #[test]
     fn fails_before_staging_when_an_incomplete_target_cannot_be_removed() {
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("ocr-cache-test");

@@ -34,7 +34,8 @@ unsafe fn known_sid(kind: WELL_KNOWN_SID_TYPE, buffer: &mut [u32]) -> io::Result
 unsafe fn medium_token() -> Result<Handle> {
     let original = security::token(
         GetCurrentProcess(),
-        TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+        // The restricted token inherits the source handle's access rights.
+        TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
     )?;
     let mut administrators = [0; 17];
     let admin = SID_AND_ATTRIBUTES {
@@ -78,10 +79,11 @@ unsafe fn medium_token() -> Result<Handle> {
         },
     });
     let label_size = size as u32 + GetLengthSid((*label).Label.Sid);
-    if SetTokenInformation(token.0, TokenIntegrityLevel, label.cast(), label_size) == 0
-        || security::integrity(token.0)? != 8192
-    {
+    if SetTokenInformation(token.0, TokenIntegrityLevel, label.cast(), label_size) == 0 {
         return Err(security::error("无法设置识字进程完整性级别"));
+    }
+    if security::integrity(token.0)? != 8192 {
+        return Err("识字进程令牌的完整性级别不是 Medium。".into());
     }
     Ok(token)
 }
@@ -158,7 +160,9 @@ pub(super) fn run(executable: &Path, work: &Path, args: &[&str]) -> Result<(u32,
                 null(),
                 null(),
                 1,
-                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                // Use the supplied pipes without initializing a hidden console
+                // for the write-restricted token.
+                DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT,
                 null(),
                 work.as_ptr(),
                 &info.StartupInfo,

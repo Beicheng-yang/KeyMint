@@ -8,6 +8,7 @@ pub(crate) const MODELS: [&str; 4] = [
     "ch_ppocr_mobile_v2.0_cls_infer.onnx",
     "ppocr_keys_v1.txt",
 ];
+pub(crate) const CAPTURE_OUTPUTS: [&str; 2] = ["capture.png-result.jpg", "capture.png-result.txt"];
 
 #[cfg(any(windows, feature = "bundled-ocr", test))]
 pub(crate) fn regular_file(path: &Path) -> io::Result<bool> {

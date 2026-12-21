@@ -439,3 +439,40 @@ pub(crate) fn capture_dir(root: &Path) -> Result<PathBuf> {
         Ok(directory.keep())
     }
 }
+
+pub(crate) fn create_capture_outputs(path: &Path) -> Result<()> {
+    unsafe {
+        let user = sid_text(token(GetCurrentProcess(), TOKEN_QUERY)?.0)?;
+        // RapidOCR opens these exact files for writing. Only administrators can
+        // add or replace entries in the capture directory.
+        let sd = descriptor(&format!(
+            "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFW;;;{user})"
+        ))?;
+        let attr = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        for name in crate::ocr_prepare::CAPTURE_OUTPUTS {
+            let output = path.join(name);
+            let handle = CreateFileW(
+                path_wide(&output).as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &attr,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(crate::core::fs_safe::path_error(
+                    "无法预建识字输出文件",
+                    &output,
+                    std::io::Error::last_os_error(),
+                ));
+            }
+            drop(Handle(handle));
+        }
+    }
+    Ok(())
+}

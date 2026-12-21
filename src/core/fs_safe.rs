@@ -2,7 +2,7 @@
 use super::win::*;
 #[cfg(not(windows))]
 type Result<T> = std::result::Result<T, String>;
-use crate::ocr_prepare::{regular_file, retry, MODELS};
+use crate::ocr_prepare::{regular_file, retry, CAPTURE_OUTPUTS, MODELS};
 #[cfg(windows)]
 use std::os::windows::{
     ffi::OsStrExt,
@@ -237,6 +237,7 @@ impl ManagedOcr {
             OcrDirectory::Capture => {
                 let mut allowed = MODELS.to_vec();
                 allowed.push("capture.png");
+                allowed.extend(CAPTURE_OUTPUTS);
                 collect_files(path, &allowed, &[MARKER, ACTIVE], &mut files)?;
             }
             #[cfg(any(feature = "bundled-ocr", test))]
@@ -355,10 +356,16 @@ mod tests {
         assert!(path.join("capture.png").is_file());
 
         fs::write(path.join(MARKER), OWNER).unwrap();
+        let result_image = path.join("capture.png-result.jpg");
+        let result_text = path.join("capture.png-result.txt");
+        fs::write(&result_image, []).unwrap();
+        fs::write(&result_text, []).unwrap();
         fs::write(path.join("unknown"), []).unwrap();
         assert!(remove_ocr(&path, OcrDirectory::Capture, false).is_err());
         assert!(path.join("capture.png").is_file());
         assert!(path.join("unknown").is_file());
+        assert!(result_image.is_file());
+        assert!(result_text.is_file());
         fs::remove_file(path.join("unknown")).unwrap();
 
         cleanup_result(remove_ocr(&path, OcrDirectory::Capture, false).map(|_| ()));
