@@ -2209,9 +2209,10 @@ impl MiniBar {
         if hwnd.is_null() {
             return Err("无法创建录制控制条。".into());
         }
-        state.borrow().draw(hwnd)?;
+        let window = Self { hwnd, state };
+        window.state.borrow().draw(window.hwnd)?;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        Ok(Some(Self { hwnd, state }))
+        Ok(Some(window))
     }
 
     pub unsafe fn sync(&self, paused: bool, muted: bool, elapsed_secs: u64) -> Result<()> {
@@ -2252,9 +2253,7 @@ impl MiniBar {
 impl Drop for MiniBar {
     fn drop(&mut self) {
         unsafe {
-            if IsWindow(self.hwnd) != 0 {
-                DestroyWindow(self.hwnd);
-            }
+            destroy_record_popup(self.hwnd, (&*self.state as *const RefCell<MiniState>).cast());
         }
     }
 }
@@ -2266,8 +2265,11 @@ unsafe extern "system" fn minibar_proc(
     l: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCREATE {
-        let cs = &*(l as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return attach_record_popup(hwnd, msg, w, l);
+    }
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, w, l);
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<MiniState>;
     if ptr.is_null() {
@@ -2569,7 +2571,7 @@ impl DoneState {
 
 pub struct CompletionCard {
     hwnd: HWND,
-    _state: Box<RefCell<DoneState>>,
+    state: Box<RefCell<DoneState>>,
 }
 
 impl CompletionCard {
@@ -2634,27 +2636,48 @@ impl CompletionCard {
         if hwnd.is_null() {
             return Err("无法创建完成提示卡。".into());
         }
-        state.borrow().draw(hwnd)?;
+        let window = Self { hwnd, state };
+        window.state.borrow().draw(window.hwnd)?;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, 1, 10_000, None);
-        Ok(Self { hwnd, _state: state })
+        Ok(window)
     }
 }
 
 impl Drop for CompletionCard {
     fn drop(&mut self) {
         unsafe {
-            if IsWindow(self.hwnd) != 0 {
-                DestroyWindow(self.hwnd);
-            }
+            destroy_record_popup(self.hwnd, (&*self.state as *const RefCell<DoneState>).cast());
         }
+    }
+}
+
+unsafe fn attach_record_popup(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let cs = &*(l as *const CREATESTRUCTW);
+    SetLastError(0);
+    if SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize) == 0
+        && GetLastError() != 0
+    {
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, w, l)
+}
+
+unsafe fn destroy_record_popup(hwnd: HWND, state: *const c_void) {
+    if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == state as isize && DestroyWindow(hwnd) == 0 {
+        let error = std::io::Error::last_os_error();
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        eprintln!("无法销毁录屏浮窗：{error}");
     }
 }
 
 unsafe extern "system" fn done_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
-        let cs = &*(l as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return attach_record_popup(hwnd, msg, w, l);
+    }
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, w, l);
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<DoneState>;
     if ptr.is_null() {
