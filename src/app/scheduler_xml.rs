@@ -1,6 +1,44 @@
 use roxmltree::Node;
 
 pub(crate) const ARG: &str = "--scheduled-start";
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StartupTask {
+    Absent,
+    Disabled,
+    Current,
+    OtherCopy,
+    Unverified,
+}
+
+impl StartupTask {
+    pub(crate) fn for_display(detected: Option<Self>, elevated: bool, admin_intent: bool) -> Self {
+        match detected {
+            Some(Self::Absent) if !elevated && admin_intent => Self::Unverified,
+            Some(task) => task,
+            None => Self::Unverified,
+        }
+    }
+
+    pub(crate) fn enabled(self) -> bool {
+        matches!(self, Self::Current | Self::OtherCopy)
+    }
+
+    pub(crate) fn needs_cleanup(self) -> bool {
+        self != Self::Absent
+    }
+
+    pub(crate) fn label(self, normal: bool) -> &'static str {
+        match self {
+            Self::Current => "管理员权限自启",
+            Self::OtherCopy => "管理员自启使用另一受保护副本",
+            Self::Unverified => "待核实（需管理员权限）",
+            _ if normal => "普通权限自启",
+            Self::Disabled => "已关闭（管理员任务已禁用）",
+            Self::Absent => "已关闭",
+        }
+    }
+}
+
 const SOURCE: &str = "KeyMint.Autostart.v1";
 const NS: &str = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
@@ -93,6 +131,31 @@ pub(crate) fn command_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_state_distinguishes_absent_disabled_and_unverified() {
+        use StartupTask::*;
+        assert!(!Absent.needs_cleanup());
+        for task in [Disabled, Current, OtherCopy, Unverified] {
+            assert!(task.needs_cleanup());
+        }
+        assert!(!Unverified.enabled());
+        assert!(!Disabled.enabled());
+        assert!(Current.enabled());
+        assert!(OtherCopy.enabled());
+        assert_eq!(Unverified.label(true), "待核实（需管理员权限）");
+        assert_eq!(Disabled.label(true), "普通权限自启");
+    }
+
+    #[test]
+    fn ordinary_startup_status_reports_visible_tasks_and_uncertain_absence() {
+        use StartupTask::*;
+        assert_eq!(StartupTask::for_display(Some(Current), false, true), Current);
+        assert_eq!(StartupTask::for_display(Some(Absent), false, true), Unverified);
+        assert_eq!(StartupTask::for_display(Some(Absent), true, true), Absent);
+        assert_eq!(StartupTask::for_display(Some(Absent), false, false), Absent);
+        assert_eq!(StartupTask::for_display(None, false, false), Unverified);
+    }
 
     const SID: &str = "S-1-5-21-120-340-560-1001";
     const NAME: &str = "KeyMint_S_1_5_21_120_340_560_1001";

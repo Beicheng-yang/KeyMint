@@ -126,7 +126,7 @@ pub(super) unsafe fn gate() -> Result<Option<Handle>> {
     mutex(GATE)
 }
 
-unsafe fn verify_peer(process: HANDLE, elevated: bool) -> Result<()> {
+pub(super) unsafe fn verify_peer(process: HANDLE, elevated: bool) -> Result<()> {
     let me = GetCurrentProcess();
     let local = security::token(me, TOKEN_QUERY)?;
     let peer = security::token(process, TOKEN_QUERY)?;
@@ -189,29 +189,8 @@ unsafe fn launch(owner: HWND) -> Result<Pipe> {
     let exe_path = security::process_path(GetCurrentProcess())?;
     // Keep the selected image and all directories stable throughout the UAC exchange.
     pipe.1 = security::pin_image(&exe_path)?;
-    let exe = security::path_wide(&exe_path);
-    let parameters = wide(&format!("{ARG} {} {nonce}", GetCurrentProcessId()));
-    let verb = wide("runas");
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-        hwnd: owner,
-        lpVerb: verb.as_ptr(),
-        lpFile: exe.as_ptr(),
-        lpParameters: parameters.as_ptr(),
-        nShow: SW_SHOWNORMAL,
-        ..zeroed()
-    };
-    if ShellExecuteExW(&mut info) == 0 {
-        if GetLastError() == ERROR_CANCELLED {
-            return Err("已取消管理员权限请求。".into());
-        }
-        return Err(security::error("无法请求管理员权限"));
-    }
-    if info.hProcess.is_null() {
-        return Err("无法验证管理员子进程。".into());
-    }
-    let process = Handle(info.hProcess);
+    let parameters = format!("{ARG} {} {nonce}", GetCurrentProcessId());
+    let process = run_elevated(owner, &exe_path, &parameters)?;
     let expected = GetProcessId(process.0);
     if expected == 0 {
         return Err(security::error("无法读取管理员子进程标识"));
@@ -235,6 +214,32 @@ unsafe fn launch(owner: HWND) -> Result<Pipe> {
         }
         std::thread::sleep(Duration::from_millis(15));
     }
+}
+
+pub(super) unsafe fn run_elevated(owner: HWND, exe_path: &std::path::Path, parameters: &str) -> Result<Handle> {
+    let exe = security::path_wide(exe_path);
+    let parameters = wide(parameters);
+    let verb = wide("runas");
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        hwnd: owner,
+        lpVerb: verb.as_ptr(),
+        lpFile: exe.as_ptr(),
+        lpParameters: parameters.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..zeroed()
+    };
+    if ShellExecuteExW(&mut info) == 0 {
+        if GetLastError() == ERROR_CANCELLED {
+            return Err("已取消管理员权限请求。".into());
+        }
+        return Err(security::error("无法请求管理员权限"));
+    }
+    if info.hProcess.is_null() {
+        return Err("无法验证管理员子进程。".into());
+    }
+    Ok(Handle(info.hProcess))
 }
 
 pub(crate) struct Arrival {

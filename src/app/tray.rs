@@ -114,6 +114,7 @@ enum Elevation {
     Connecting(Receiver<Result<handoff::Pipe>>, bool),
     Draining(Receiver<Result<()>>, handoff::Pipe, bool),
     WaitingForAck(handoff::Pipe, Instant),
+    Cleaning(Receiver<Result<()>>, scheduler::Disable),
     Recovering(String, Instant),
 }
 
@@ -155,6 +156,24 @@ impl Resident {
             Err(err) => {
                 KillTimer(hwnd, ADMIN_TIMER);
                 Err(err)
+            }
+        }
+    }
+
+    pub(crate) unsafe fn request_startup_cleanup(&mut self, hwnd: HWND, action: scheduler::Disable) -> Result<()> {
+        self.check_elevation()?;
+        if SetTimer(hwnd, ADMIN_TIMER, 100, None) == 0 {
+            return Err("无法启动管理员自启清理计时器。".into());
+        }
+        match scheduler::request_cleanup(hwnd as isize, action) {
+            Ok(receiver) => {
+                self.busy = true;
+                self.elevation = Some(Elevation::Cleaning(receiver, action));
+                Ok(())
+            }
+            Err(error) => {
+                KillTimer(hwnd, ADMIN_TIMER);
+                Err(error)
             }
         }
     }
@@ -244,6 +263,23 @@ impl Resident {
                     Err(error) => error,
                 }
             }
+            Elevation::Cleaning(receiver, action) => {
+                let result = match receiver.try_recv() {
+                    Err(TryRecvError::Empty) => {
+                        self.elevation = Some(Elevation::Cleaning(receiver, action));
+                        return;
+                    }
+                    Err(TryRecvError::Disconnected) => Err("管理员自启清理线程已停止。".into()),
+                    Ok(result) => result,
+                };
+                self.busy = false;
+                KillTimer(hwnd, ADMIN_TIMER);
+                if result.is_ok() && matches!(action, scheduler::Disable::Admin) {
+                    self.config.run_as_admin = false;
+                }
+                settings::startup_cleanup_result(self.settings, hwnd, result);
+                return;
+            }
             Elevation::Recovering(error, deadline) => {
                 let restored = (|| {
                     if self.instance.is_none() {
@@ -288,9 +324,8 @@ impl Resident {
         settings::elevation_result(self.settings, hwnd, error);
     }
 
-    fn hotkey_warning(&self) -> Option<String> {
-        let mut warnings = Vec::new();
-        let failed = [
+    fn failed_primary_hotkeys(&self) -> Vec<&'static str> {
+        [
             (self.config.shortcut, "区域截图"),
             (self.config.search_shortcut, "灵键搜索"),
             (self.config.launcher_shortcut, "灵键键盘"),
@@ -299,7 +334,12 @@ impl Resident {
         .into_iter()
         .zip(self.hotkey.ids)
         .filter_map(|((shortcut, title), id)| (shortcut.is_some() && id == 0).then_some(title))
-        .collect::<Vec<_>>();
+        .collect()
+    }
+
+    fn hotkey_warning(&self) -> Option<String> {
+        let mut warnings = Vec::new();
+        let failed = self.failed_primary_hotkeys();
         if !failed.is_empty() {
             warnings.push(format!("{}热键已被占用，可在设置中更改。", failed.join("、")));
         }
@@ -815,7 +855,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
             }
         }
-        CHANGE_TAB => {
+        CHANGE_TAB if !(*ptr).handoff_quiescing() => {
             if let (Some(tab), Some(window)) = (Tab::ALL.get(w).copied(), &(*ptr).window) {
                 if tab != window.tab() {
                     let mut next = (*ptr).config.clone();
@@ -843,7 +883,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 window.hide();
             }
         }
-        AWAKE_ACTION => {
+        AWAKE_ACTION if !(*ptr).handoff_quiescing() => {
             if let Err(err) = (*ptr).awake_action(hwnd, w, l) {
                 show_error(hwnd, &err);
             }
@@ -1081,7 +1121,18 @@ unsafe fn complete_elevation(arrival: &handoff::Arrival, config: &mut Config) ->
     Ok(())
 }
 
+pub(crate) unsafe fn scheduled_resident() -> Result<()> {
+    if !security::elevated()? || !security::protected_path(&security::process_path(windows_sys::Win32::System::Threading::GetCurrentProcess())?)? {
+        return Err("管理员自启程序路径或权限验证失败。".into());
+    }
+    resident_impl(None, false, true)
+}
+
 pub unsafe fn resident(arrival: Option<handoff::Arrival>, normal_autostart: bool) -> Result<()> {
+    resident_impl(arrival, normal_autostart, false)
+}
+
+unsafe fn resident_impl(arrival: Option<handoff::Arrival>, normal_autostart: bool, scheduled: bool) -> Result<()> {
     if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
         return Err(format!(
             "无法设置 DPI 模式：{}",
@@ -1127,6 +1178,9 @@ pub unsafe fn resident(arrival: Option<handoff::Arrival>, normal_autostart: bool
     }
     let _focus_hook = ForegroundHook(focus_hook);
     let config = Config::load()?;
+    if scheduled && !config.run_as_admin {
+        return Ok(());
+    }
     if arrival.is_none() {
         ocr::cleanup();
     }
@@ -1221,10 +1275,10 @@ pub unsafe fn resident(arrival: Option<handoff::Arrival>, normal_autostart: bool
         return Err("添加通知区域图标失败。".into());
     }
     if let Some(arrival) = arrival.as_ref() {
-        let result = if warning.is_none() {
+        let result = if resident.failed_primary_hotkeys().is_empty() {
             complete_elevation(arrival, &mut resident.config)
         } else {
-            Err(format!("新实例无法注册全部全局热键。{}", warning.unwrap()))
+            Err(format!("新实例无法注册全部主热键。{}", warning.as_deref().unwrap_or_default()))
         };
         if let Err(error) = result {
             DestroyWindow(hwnd);
@@ -1234,7 +1288,7 @@ pub unsafe fn resident(arrival: Option<handoff::Arrival>, normal_autostart: bool
     }
     if security::elevated()? && resident.config.run_as_admin {
         match scheduler::status() {
-            Ok(Some(true)) => notice(hwnd, "管理员自启使用另一个受保护副本，请在设置中查看路径。"),
+            Ok(crate::scheduler_xml::StartupTask::OtherCopy) => notice(hwnd, "管理员自启使用另一个受保护副本，请在设置中查看路径。"),
             Err(error) => notice(hwnd, &error),
             _ => {}
         }

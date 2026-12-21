@@ -63,7 +63,23 @@ fn main() {
     use core::win::*;
     unsafe {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if args.first().is_some_and(|arg| arg == app::scheduler::REMOVE_ARG) {
+            let request = match args.as_slice() {
+                [_, pid, action] => pid.to_str().and_then(|pid| pid.parse().ok())
+                    .zip(action.to_str().and_then(app::scheduler::Disable::parse)),
+                _ => None,
+            };
+            let result = request
+                .ok_or_else(|| "无效的管理员自启清理参数。".into())
+                .and_then(|(parent, action)| app::scheduler::cleanup_child(parent, action));
+            if let Err(error) = result {
+                show_error(null_mut(), &error);
+                std::process::exit(1);
+            }
+            return;
+        }
         let result = match args.as_slice() {
+            [arg] if arg == app::scheduler::RESIDENT_ARG => app::tray::scheduled_resident(),
             [arg] if arg == app::scheduler::ARG => app::scheduler::launch_scheduled(),
             [arg, pid, nonce] if arg == app::handoff::ARG => {
                 pid.to_str().and_then(|value| value.parse().ok()).zip(nonce.to_str())

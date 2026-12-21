@@ -1,12 +1,13 @@
-use super::{security, system};
+use super::{handoff, security, system};
 pub(crate) use crate::scheduler_xml::ARG;
-use crate::scheduler_xml::{command_path, task_xml};
-use crate::{core::win::*, settings::startup};
+use crate::scheduler_xml::{command_path, task_xml, StartupTask};
+use crate::{core::{config::Config, win::*}, settings::startup};
 use std::{
     io::Write,
     os::windows::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 use windows::{
@@ -14,7 +15,7 @@ use windows::{
     Win32::System::{
         Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
         TaskScheduler::{
-            IRegisteredTask, ITaskService, TaskScheduler, TASK_STATE_QUEUED, TASK_STATE_RUNNING,
+            IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_STATE_QUEUED, TASK_STATE_RUNNING,
         },
     },
 };
@@ -22,7 +23,8 @@ use windows_sys::Win32::{
     Security::{OWNER_SECURITY_INFORMATION, TOKEN_QUERY},
     System::{
         SystemInformation::GetSystemDirectoryW,
-        Threading::{GetCurrentProcess, CREATE_NO_WINDOW},
+        Threading::{GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcess,
+        WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION},
     },
     UI::Shell::FOLDERID_ProgramFiles,
 };
@@ -53,21 +55,20 @@ struct RegisteredTask {
     _apartment: Option<system::Apartment>,
 }
 
+unsafe fn root_folder() -> Result<ITaskFolder> {
+    let service: ITaskService =
+        CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).map_err(task_error)?;
+    let empty = VARIANT::default();
+    service.Connect(&empty, &empty, &empty, &empty).map_err(task_error)?;
+    service.GetFolder(&BSTR::from(r"\")).map_err(task_error)
+}
+
 fn read_task(name: &str) -> Result<Option<RegisteredTask>> {
     unsafe {
         let apartment = system::Apartment::enter_if_needed()?;
-        let service: ITaskService =
-            CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).map_err(task_error)?;
-        let empty = VARIANT::default();
-        service
-            .Connect(&empty, &empty, &empty, &empty)
-            .map_err(task_error)?;
-        let root = service.GetFolder(&BSTR::from(r"\")).map_err(task_error)?;
+        let root = root_folder()?;
         match root.GetTask(&BSTR::from(name)) {
-            Ok(task) => Ok(Some(RegisteredTask {
-                task,
-                _apartment: apartment,
-            })),
+            Ok(task) => Ok(Some(RegisteredTask { task, _apartment: apartment })),
             Err(e) if e.code().0 as u32 == 0x80070002 => Ok(None),
             Err(e) => Err(task_error(e)),
         }
@@ -195,19 +196,22 @@ fn delete(name: &str, task: &RegisteredTask, deadline: Instant) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn status() -> Result<Option<bool>> {
+pub(crate) fn status() -> Result<StartupTask> {
     let (sid, name) = user()?;
-    read_task(&name)?
-        .map(|task| {
-            let (_, installed) = check_xml(&task, &sid, &name)?;
-            let current = canonical(&exe()?)?;
-            Ok(verified_path(&installed).map_or(true, |installed| {
-                !installed
-                    .as_os_str()
-                    .eq_ignore_ascii_case(current.as_os_str())
-            }))
-        })
-        .transpose()
+    let Some(task) = read_task(&name)? else {
+        return Ok(StartupTask::Absent);
+    };
+    let (_, installed) = check_xml(&task, &sid, &name)?;
+    if unsafe { task.task.Enabled() }.map_err(task_error)?.0 == 0 {
+        return Ok(StartupTask::Disabled);
+    }
+    let current = canonical(&exe()?)?;
+    let installed = verified_path(&installed)?;
+    if installed.as_os_str().eq_ignore_ascii_case(current.as_os_str()) {
+        Ok(StartupTask::Current)
+    } else {
+        Ok(StartupTask::OtherCopy)
+    }
 }
 
 pub(crate) fn confirm_copy(owner: HWND) -> Result<bool> {
@@ -372,12 +376,28 @@ pub(crate) fn enable(copy: bool, deadline: Instant) -> Result<Option<Upgrade>> {
     }
 }
 
-pub(crate) fn remove(deadline: Instant) -> Result<Option<String>> {
+struct RemovedTask {
+    xml: String,
+    enabled: bool,
+}
+
+fn remove(deadline: Instant) -> Result<Option<RemovedTask>> {
     let (sid, name) = user()?;
     if let Some(task) = read_task(&name)? {
         let (xml, _) = check_xml(&task, &sid, &name)?;
-        delete(&name, &task, deadline)?;
-        Ok(Some(xml))
+        let enabled = unsafe { task.task.Enabled() }.map_err(task_error)?.0 != 0;
+        if let Err(error) = delete(&name, &task, deadline) {
+            let rollback = match read_task(&name) {
+                Ok(None) => restore(&xml),
+                Ok(Some(_)) => Ok(()),
+                Err(error) => Err(error),
+            };
+            return Err(match rollback {
+                Ok(()) => error,
+                Err(rollback_error) => format!("{error} 无法确认或恢复原任务：{rollback_error}"),
+            });
+        }
+        Ok(Some(RemovedTask { xml, enabled }))
     } else {
         Ok(None)
     }
@@ -388,12 +408,121 @@ pub(crate) fn restore(xml: &str) -> Result<()> {
     register(&name, xml, Instant::now() + Duration::from_secs(4))
 }
 
+pub(crate) const REMOVE_ARG: &str = "--remove-admin-task";
+pub(crate) const RESIDENT_ARG: &str = "--scheduled-resident";
+
+#[derive(Clone, Copy)]
+pub(crate) enum Disable {
+    Admin,
+    Startup,
+}
+
+impl Disable {
+    pub(crate) fn parse(arg: &str) -> Option<Self> {
+        match arg {
+            "admin" => Some(Self::Admin),
+            "startup" => Some(Self::Startup),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn request_cleanup(owner: isize, action: Disable) -> Result<mpsc::Receiver<Result<()>>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("keymint-autostart-cleanup".into())
+        .spawn(move || unsafe {
+            let result = (|| {
+                let _apartment = system::Apartment::enter()?;
+                let path = security::process_path(GetCurrentProcess())?;
+                let _image = security::pin_image(&path)?;
+                let action = match action { Disable::Admin => "admin", Disable::Startup => "startup" };
+                let args = format!("{REMOVE_ARG} {} {action}", GetCurrentProcessId());
+                let process = handoff::run_elevated(owner as HWND, &path, &args)?;
+                let mut exit = 0;
+                if WaitForSingleObject(process.0, INFINITE) != WAIT_OBJECT_0
+                    || GetExitCodeProcess(process.0, &mut exit) == 0
+                {
+                    return Err(security::error("无法确认管理员自启清理结果"));
+                }
+                if exit != 0 {
+                    return Err("管理员自启清理失败。".into());
+                }
+                Ok(())
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|e| format!("无法启动管理员自启清理：{e}"))?;
+    Ok(rx)
+}
+
+pub(crate) unsafe fn cleanup_child(parent: u32, action: Disable) -> Result<()> {
+    if !security::elevated()? {
+        return Err("清理管理员自启任务需要管理员权限。".into());
+    }
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, parent);
+    if process.is_null() {
+        return Err(security::error("无法核验自启清理请求来源"));
+    }
+    let process = security::Handle(process);
+    handoff::verify_peer(process.0, false)?;
+    disable(&mut Config::load()?, action)
+}
+
+pub(crate) unsafe fn disable(config: &mut Config, action: Disable) -> Result<()> {
+    let normal = startup::snapshot()?;
+    let saved_task = remove(deadline())?;
+    let keep_normal = matches!(action, Disable::Admin)
+        && (normal.is_some() || saved_task.as_ref().is_some_and(|task| task.enabled));
+    let result = (|| {
+        startup::set(keep_normal)?;
+        if matches!(action, Disable::Admin) {
+            let mut next = config.clone();
+            next.run_as_admin = false;
+            next.save()?;
+            *config = next;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let mut errors = vec![error];
+        if let Err(error) = startup::restore(normal) {
+            errors.push(error);
+        }
+        if let Some(task) = saved_task {
+            if let Err(error) = restore(&task.xml) {
+                errors.push(error);
+            }
+        }
+        return Err(errors.join(" / "));
+    }
+    Ok(())
+}
+
 pub(crate) fn launch_scheduled() -> Result<()> {
     let exe = exe()?;
     if !unsafe { security::elevated()? && security::protected_path(&exe)? } {
         return Err("管理员自启程序路径或权限验证失败。".into());
     }
+    if !Config::load()?.run_as_admin {
+        // This launcher is itself the scheduled action. Delete its registration
+        // without sending /End to the currently running launcher.
+        let (sid, name) = user()?;
+        if let Some(task) = read_task(&name)? {
+            let (_, path) = check_xml(&task, &sid, &name)?;
+            if verified_path(&path)?.as_os_str().eq_ignore_ascii_case(canonical(&exe)?.as_os_str())
+                && !Config::load()?.run_as_admin
+            {
+                unsafe { root_folder()?.DeleteTask(&BSTR::from(&name), 0) }.map_err(task_error)?;
+                if read_task(&name)?.is_some() {
+                    return Err("失效的管理员自启任务尚未删除。".into());
+                }
+            }
+        }
+        return Ok(());
+    }
     Command::new(exe)
+        .arg(RESIDENT_ARG)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map(|_| ())

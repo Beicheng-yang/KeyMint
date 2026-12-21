@@ -768,19 +768,25 @@ impl Settings {
         };
         SetDlgItemTextW(hwnd, RUN_LEVEL, wide(status).as_ptr());
         EnableWindow(GetDlgItem(hwnd, RUN_ADMIN), i32::from(!pending));
+        EnableWindow(GetDlgItem(hwnd, AUTOSTART), i32::from(!pending));
+        invalidate_button(hwnd, RUN_ADMIN);
+    }
+
+    unsafe fn startup_task(&self) -> Result<crate::scheduler_xml::StartupTask> {
+        use crate::scheduler_xml::StartupTask;
+        let admin_intent = (*self.app).config.run_as_admin;
+        match scheduler::status() {
+            Ok(task) => Ok(StartupTask::for_display(Some(task), self.elevated, admin_intent)),
+            Err(_) if !self.elevated => Ok(StartupTask::for_display(None, false, admin_intent)),
+            Err(error) => Err(error),
+        }
     }
 
     unsafe fn update_startup(&self, hwnd: HWND) -> Result<()> {
         let normal = startup::enabled()?;
-        let highest = if self.elevated { scheduler::status()? } else { None };
-        self.autorun.set(normal || highest.is_some());
-        let state = match (normal, highest) {
-            (_, Some(true)) => "管理员自启使用另一受保护副本",
-            (_, Some(false)) => "管理员权限自启",
-            (true, None) => "普通权限自启",
-            _ => "已关闭",
-        };
-        SetDlgItemTextW(hwnd, STARTUP_STATE, wide(state).as_ptr());
+        let task = self.startup_task()?;
+        self.autorun.set(normal || task.enabled());
+        SetDlgItemTextW(hwnd, STARTUP_STATE, wide(task.label(normal)).as_ptr());
         invalidate_button(hwnd, AUTOSTART);
         Ok(())
     }
@@ -798,22 +804,12 @@ impl Settings {
         let enabled = (*self.app).config.run_as_admin;
         if enabled {
             if self.elevated {
-                let normal = startup::snapshot()?;
-                let saved_task = scheduler::remove(scheduler::deadline())?;
-                let result = (|| {
-                    startup::set(self.autorun.get())?;
-                    self.save_admin(false)
-                })();
-                if let Err(error) = result {
-                    startup::restore(normal)?;
-                    if let Some(xml) = saved_task {
-                        scheduler::restore(&xml)?;
-                    }
-                    return Err(error);
-                }
+                scheduler::disable(&mut (*self.app).config, scheduler::Disable::Admin)?;
                 self.report(hwnd, "已关闭，当前窗口仍为管理员权限，下次启动将按普通权限运行。", INK);
+            } else if self.startup_task()?.needs_cleanup() {
+                (*self.app).request_startup_cleanup(self.owner, scheduler::Disable::Admin)?;
             } else {
-                self.change(|cfg| cfg.run_as_admin = false)?;
+                self.save_admin(false)?;
             }
         } else {
             let copy = self.autorun.get() && scheduler::confirm_copy(hwnd)?;
@@ -853,12 +849,14 @@ impl Settings {
                     return Err("管理员权限请求正在进行。".into());
                 }
                 if self.autorun.get() {
-                    let task = if self.elevated { scheduler::remove(scheduler::deadline())? } else { None };
-                    if let Err(error) = startup::set(false) {
-                        if let Some(xml) = task {
-                            scheduler::restore(&xml)?;
-                        }
-                        return Err(error);
+                    if self.elevated {
+                        scheduler::disable(&mut (*self.app).config, scheduler::Disable::Startup)?;
+                    } else if self.startup_task()?.needs_cleanup() {
+                        (*self.app).request_startup_cleanup(self.owner, scheduler::Disable::Startup)?;
+                        self.update_admin(hwnd);
+                        return Ok(());
+                    } else {
+                        startup::set(false)?;
                     }
                 } else {
                     let admin = self.elevated && (*self.app).config.run_as_admin;
@@ -1697,7 +1695,28 @@ pub(crate) unsafe fn elevation_result(hwnd: HWND, owner: HWND, text: &str) {
         return;
     }
     (*ptr).update_admin(hwnd);
-    (*ptr).report(hwnd, text, ERROR_TEXT);
+    let message = match (*ptr).update_startup(hwnd) {
+        Ok(()) => text.to_owned(),
+        Err(error) => format!("{text} {error}"),
+    };
+    (*ptr).report(hwnd, &message, ERROR_TEXT);
+}
+
+pub(crate) unsafe fn startup_cleanup_result(hwnd: HWND, owner: HWND, result: Result<()>) {
+    if let Err(error) = result {
+        elevation_result(hwnd, owner, &error);
+        return;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Settings;
+    if let Some(settings) = ptr.as_ref() {
+        settings.update_admin(hwnd);
+        match settings.update_startup(hwnd) {
+            Ok(()) => settings.report(hwnd, "管理员自启任务已清理。", INK),
+            Err(error) => settings.report(hwnd, &error, ERROR_TEXT),
+        }
+    } else {
+        tray::notice(owner, "管理员自启任务已清理。");
+    }
 }
 
 pub(crate) unsafe fn command_active(hwnd: HWND) -> bool {
