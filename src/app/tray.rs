@@ -13,6 +13,7 @@ use crate::{
         capture::{pin, run_with, CaptureOutcome, Mode},
         clipboard::{paste, window as history},
         ocr,
+        quick_clip,
         record::{self, RecordPhase},
     },
 };
@@ -336,6 +337,7 @@ impl Resident {
             (self.config.search_shortcut, "灵键搜索"),
             (self.config.launcher_shortcut, "灵键键盘"),
             (self.config.record_shortcut, "屏幕录制"),
+            (self.config.quick_clip_shortcut, "快速剪辑"),
         ]
         .into_iter()
         .zip(self.hotkey.ids)
@@ -609,6 +611,9 @@ unsafe fn dispatch(hwnd: HWND, action: Action, from_search: bool) -> Result<()> 
         history::close();
         return settings::show(hwnd, ptr, anchor, action == Action::ClipboardSettings);
     }
+    if action == Action::QuickClip {
+        return quick_clip::ui::open(hwnd);
+    }
     if action == Action::Record {
         history::close();
         DwmFlush();
@@ -639,7 +644,7 @@ unsafe fn dispatch(hwnd: HWND, action: Action, from_search: bool) -> Result<()> 
                 }
             })
         }
-        Action::Record | Action::Settings | Action::ClipboardSettings => unreachable!(),
+        Action::Record | Action::QuickClip | Action::Settings | Action::ClipboardSettings => unreachable!(),
         Action::Clipboard => {
             (*ptr).cancel_paste(hwnd);
             let target = (*ptr).clipboard_target;
@@ -793,6 +798,7 @@ unsafe fn menu(hwnd: HWND, point: POINT) {
     } else {
         items.push((MenuCmd::Action(Action::Record), "屏幕录制".into()));
     }
+    items.push((MenuCmd::Action(Action::QuickClip), "快速剪辑".into()));
     for action in [Action::Search, Action::Launcher, Action::Settings, Action::Quit] {
         let label = match action {
             Action::Search => "打开灵键搜索",
@@ -1006,6 +1012,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     return 0;
                 }
             }
+            quick_clip::ui::close();
             (*ptr).recorder.shutdown(hwnd);
             if (*ptr).awake.active() {
                 if let Err(err) = (*ptr).awake.select(None, false) {
@@ -1036,6 +1043,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     post(hwnd, Action::Launcher);
                 } else if w == (*ptr).hotkey.ids[3] as usize {
                     post(hwnd, Action::Record);
+                } else if w == (*ptr).hotkey.ids[4] as usize {
+                    post(hwnd, Action::QuickClip);
                 } else if let Some(key) = (*ptr).hotkey.direct_key(w as i32) {
                     if let Err(err) = run_direct(hwnd, key) {
                         show_error(hwnd, &err);
@@ -1080,6 +1089,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             KillTimer(hwnd, AWAKE_TIMER);
             pin::close_all();
             ocr::close_all();
+            quick_clip::ui::close();
             (*ptr).hotkey.unregister(hwnd);
             Shell_NotifyIconW(NIM_DELETE, &icon(hwnd, &(*ptr).awake));
             PostQuitMessage(0);
@@ -1322,6 +1332,9 @@ unsafe fn resident_impl(arrival: Option<handoff::Arrival>, normal_autostart: boo
                     continue;
                 }
                 if ocr::handle_dialog_message(&msg) {
+                    continue;
+                }
+                if quick_clip::ui::handle_message(&msg) {
                     continue;
                 }
                 TranslateMessage(&msg);

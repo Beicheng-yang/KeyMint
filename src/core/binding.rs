@@ -4,6 +4,7 @@ use std::path::Path;
 pub enum Action {
     Capture,
     Record,
+    QuickClip,
     Ocr,
     Color,
     Search,
@@ -18,9 +19,10 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [(Self, &'static str, &'static str); 13] = [
+    pub const ALL: [(Self, &'static str, &'static str); 14] = [
         (Self::Capture, "capture", "区域截图"),
         (Self::Record, "record", "屏幕录制"),
+        (Self::QuickClip, "quick-clip", "快速剪辑"),
         (Self::Ocr, "ocr", "直接识字"),
         (Self::Color, "color", "屏幕取色"),
         (Self::Search, "search", "灵键搜索"),

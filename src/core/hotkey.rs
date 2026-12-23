@@ -32,6 +32,11 @@ pub(crate) const RECORD_DEFAULT: Shortcut = Shortcut {
     key: b'S' as u32,
 };
 
+pub(crate) const QUICK_CLIP_DEFAULT: Shortcut = Shortcut {
+    mods: MOD_ALT,
+    key: b'J' as u32,
+};
+
 pub fn conflict(first: Option<Shortcut>, second: Option<Shortcut>) -> bool {
     first.is_some() && first == second
 }
@@ -151,6 +156,7 @@ pub(crate) fn direct_entries(config: &Config) -> (usize, Vec<DirectPlan>) {
             || conflict(Some(shortcut), config.search_shortcut)
             || conflict(Some(shortcut), config.launcher_shortcut)
             || conflict(Some(shortcut), config.record_shortcut)
+            || conflict(Some(shortcut), config.quick_clip_shortcut)
         {
             continue;
         }
@@ -165,8 +171,8 @@ pub(crate) fn direct_entries(config: &Config) -> (usize, Vec<DirectPlan>) {
 
 #[cfg(windows)]
 pub struct State {
-    /// 对应 [区域截图, 灵键搜索, 灵键键盘, 屏幕录制] 四组主热键的注册 ID（0 表示未注册）。
-    pub ids: [i32; 4],
+    /// 对应 [区域截图, 灵键搜索, 灵键键盘, 屏幕录制, 快速剪辑] 五组主热键的注册 ID（0 表示未注册）。
+    pub ids: [i32; 5],
     pub direct: Vec<(i32, char)>,
     pub direct_total: usize,
     pub direct_failed: usize,
@@ -177,7 +183,7 @@ pub struct State {
 impl State {
     pub unsafe fn register(owner: HWND, config: &Config) -> Self {
         let mut state = Self {
-            ids: [0; 4],
+            ids: [0; 5],
             direct: Vec::new(),
             direct_total: 0,
             direct_failed: 0,
@@ -188,6 +194,7 @@ impl State {
             config.search_shortcut,
             config.launcher_shortcut,
             config.record_shortcut,
+            config.quick_clip_shortcut,
         ]
         .into_iter()
         .enumerate()
@@ -219,7 +226,7 @@ impl State {
         for id in self.ids.into_iter().filter(|id| *id != 0) {
             UnregisterHotKey(owner, id);
         }
-        self.ids = [0; 4];
+        self.ids = [0; 5];
         self.unregister_direct(owner);
     }
 
@@ -249,6 +256,7 @@ impl State {
             1 => next.search_shortcut = new,
             2 => next.launcher_shortcut = new,
             3 => next.record_shortcut = new,
+            4 => next.quick_clip_shortcut = new,
             _ => return Err("无效的热键索引。".into()),
         }
         if any_conflict(&[
@@ -256,8 +264,9 @@ impl State {
             next.search_shortcut,
             next.launcher_shortcut,
             next.record_shortcut,
+            next.quick_clip_shortcut,
         ]) {
-            return Err("搜索框、截图、录屏与键盘面板热键必须两两不同。".into());
+            return Err("搜索框、截图、录屏、快速剪辑与键盘面板热键必须两两不同。".into());
         }
         let old = self.ids[index];
         if next == *config && (old != 0 || new.is_none()) {

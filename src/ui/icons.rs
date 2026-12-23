@@ -97,10 +97,20 @@ pub const RECORD: Icon = &[
     Line((7., 4.5), (1.5, 1.5)),
 ];
 
+pub const QUICK_CLIP: Icon = &[
+    Line((-7., -5.), (7., -5.)),
+    Line((7., -5.), (7., 5.)),
+    Line((7., 5.), (-7., 5.)),
+    Line((-7., 5.), (-7., -5.)),
+    Line((-2., -5.), (-2., 5.)),
+    Line((2., -5.), (2., 5.)),
+];
+
 pub fn action(action: Action) -> Icon {
     match action {
         Action::Capture => CAPTURE,
         Action::Record => RECORD,
+        Action::QuickClip => QUICK_CLIP,
         Action::Ocr => OCR,
         Action::Color => COLOR,
         Action::Search => SEARCH,

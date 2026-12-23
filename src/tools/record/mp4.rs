@@ -537,6 +537,21 @@ pub mod win_mp4 {
         }
 
         pub unsafe fn write_video_bgra(&mut self, bgra: &[u8], pts_100ns: i64) -> Result<()> {
+            let dur = (10_000_000i64 / i64::from(self.fps)).max(10_000);
+            self.write_video_bgra_with_duration(bgra, pts_100ns, dur)
+        }
+
+        /// 显式视频样本时长版本：保持既有 NV12 转换与 PTS 单调保护，供快速剪辑按绝对
+        /// 帧端点差写入；原 `write_video_bgra` 行为与固定时长计算不变。
+        pub unsafe fn write_video_bgra_with_duration(
+            &mut self,
+            bgra: &[u8],
+            pts_100ns: i64,
+            duration_100ns: i64,
+        ) -> Result<()> {
+            if duration_100ns <= 0 {
+                return Err("视频样本时长必须大于 0。".into());
+            }
             let Some(writer) = self.writer.as_ref() else {
                 return Err("MP4 写入器已关闭。".into());
             };
@@ -545,10 +560,15 @@ pub mod win_mp4 {
                 _ => pts_100ns.max(0),
             };
             self.last_video_pts = Some(pts);
-            let dur = (10_000_000i64 / i64::from(self.fps)).max(10_000);
 
             bgra_to_nv12(bgra, self.width, self.height, &mut self.nv12_buf);
-            self.write_bytes(writer.0, self.video_stream, &self.nv12_buf, pts, dur)
+            self.write_bytes(
+                writer.0,
+                self.video_stream,
+                &self.nv12_buf,
+                pts,
+                duration_100ns,
+            )
         }
 
         pub unsafe fn write_audio_pcm16(

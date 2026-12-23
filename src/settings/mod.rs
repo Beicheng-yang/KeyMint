@@ -1,3 +1,5 @@
+pub(crate) mod rules;
+pub(crate) mod rules_win;
 pub(crate) mod startup;
 
 use crate::{
@@ -8,7 +10,7 @@ use crate::{
     core::{
         binding::Action,
         config::{
-            self, effective_record_fps, DirectMods, PasteKey, RecordAudio, RecordFormat, Tab,
+            self, effective_record_fps, DirectMods, RecordAudio, RecordFormat, Tab,
             AWAKE_MINUTES, RECORD_COUNTDOWNS, RECORD_FPS_GIF, RECORD_FPS_MP4,
         },
         gfx::{Area, Surface},
@@ -27,6 +29,7 @@ use crate::{
     },
 };
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use windows_sys::Win32::{
     System::SystemServices::SS_CENTERIMAGE,
     UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED},
@@ -93,17 +96,13 @@ const RECORDED: u32 = WM_APP + 1;
 const WINDOW_TITLE: i32 = 190;
 const VERSION_LABEL: i32 = 191;
 const PAGE_TITLE: i32 = 192;
+const CLOSE_WINDOW: i32 = 193;
 const DIRECT_MODS: i32 = 200;
 const DIRECT_HINT: i32 = 204;
 const DIRECT_STATUS: i32 = 205;
-const RULE_NAME: i32 = 270;
-const RULE_KEY: i32 = 271;
-const RULE_SAVE: i32 = 274;
-const RULE_DELETE: i32 = 275;
-const RULE_PREV: i32 = 276;
-const RULE_NEXT: i32 = 277;
-const RULE_CURRENT: i32 = 278;
-const RULE_FOLLOWING: i32 = 279;
+const RULES_TABLE: i32 = 270;
+const RULE_ADD_EDIT: i32 = 271;
+const RULE_RENAME_EDIT: i32 = 272;
 const CHROME: u32 = 0xFFEEF4F2;
 const CONTENT: u32 = 0xFFF5F8F7;
 const ERROR_TEXT: u32 = 0xFFAD2929;
@@ -120,8 +119,7 @@ struct Settings {
     button_proc: Cell<WNDPROC>,
     autorun: Cell<bool>,
     elevated: bool,
-    rule_index: Cell<usize>,
-    rule_key: Cell<PasteKey>,
+    rules: RefCell<rules_win::Rules>,
     form: RefCell<Option<Form>>,
     backgrounds: RefCell<[Option<Background>; TITLES.len()]>,
     redraw_frozen: Cell<bool>,
@@ -136,26 +134,30 @@ struct Background {
 }
 
 struct Init {
-    settings: *mut Settings,
+    settings: *const Settings,
     result: Result<()>,
 }
 
 struct RedrawGuard<'a> {
     hwnd: HWND,
-    frozen: &'a Cell<bool>,
+    settings: &'a Settings,
 }
 
 impl Drop for RedrawGuard<'_> {
     fn drop(&mut self) {
-        self.frozen.set(false);
+        self.settings.redraw_frozen.set(false);
         unsafe {
-            SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
-            RedrawWindow(
-                self.hwnd,
-                null(),
-                null_mut(),
-                RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-            );
+            if self.settings.bound_to(self.hwnd) {
+                SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
+                if self.settings.bound_to(self.hwnd) {
+                    RedrawWindow(
+                        self.hwnd,
+                        null(),
+                        null_mut(),
+                        RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    );
+                }
+            }
         }
     }
 }
@@ -181,6 +183,20 @@ impl Drop for Settings {
     }
 }
 
+// The dialog owns one strong reference until WM_NCDESTROY. A synchronous
+// callback can destroy the HWND before its caller has finished using Settings.
+unsafe fn window_settings(hwnd: HWND) -> Option<Rc<Settings>> {
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return None;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Settings;
+    if ptr.is_null() {
+        return None;
+    }
+    Rc::increment_strong_count(ptr);
+    Some(Rc::from_raw(ptr))
+}
+
 impl Settings {
     fn enter_command(&self) -> Option<CommandGuard<'_>> {
         if self.in_command.replace(true) {
@@ -199,6 +215,9 @@ impl Settings {
         self.form.replace(Some(f));
         self.layout_shell();
         self.layout_page();
+        if self.page.get() == 3 {
+            self.show_page_default_status(hwnd);
+        }
         if SetTimer(hwnd, CLOCK, 1000, None) == 0 || SetTimer(hwnd, HOVER, 40, None) == 0 {
             return Err("无法启动设置中心计时器。".into());
         }
@@ -206,30 +225,67 @@ impl Settings {
     }
 
     unsafe fn report(&self, hwnd: HWND, status: &str, color: u32) {
+        if !self.bound_to(hwnd) {
+            return;
+        }
         self.status_color.set(color);
         let control = GetDlgItem(hwnd, STATUS);
         if !control.is_null() && (!status.is_empty() || GetWindowTextLengthW(control) != 0) {
             SetWindowTextW(control, wide(status).as_ptr());
-            InvalidateRect(control, null(), 1);
+            if self.bound_to(hwnd) && GetDlgItem(hwnd, STATUS) == control {
+                InvalidateRect(control, null(), 1);
+            }
         }
+    }
+
+    unsafe fn show_page_default_status(&self, hwnd: HWND) {
+        let control = GetDlgItem(hwnd, STATUS);
+        if control.is_null() {
+            return;
+        }
+        let existing = if GetWindowTextLengthW(control) == 0 {
+            String::new()
+        } else {
+            form::window_text(control)
+        };
+        let error = !existing.is_empty() && self.status_color.get() == ERROR_TEXT;
+        if rules::default_status_visible(&existing, error) {
+            if existing != rules::DEFAULT_STATUS || self.status_color.get() != INK {
+                self.report(hwnd, rules::DEFAULT_STATUS, INK);
+            }
+        }
+    }
+
+    unsafe fn bound_to(&self, hwnd: HWND) -> bool {
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return false;
+        }
+        GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Settings == self as *const Settings
     }
 
     unsafe fn freeze_redraw(&self, hwnd: HWND) -> Option<RedrawGuard<'_>> {
         // DefWindowProc changes WS_VISIBLE for WM_SETREDRAW.
-        if self.redraw_frozen.get() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        if !self.bound_to(hwnd)
+            || self.redraw_frozen.get()
+            || IsWindowVisible(hwnd) == 0
+            || IsIconic(hwnd) != 0
+        {
             return None;
         }
         self.redraw_frozen.set(true);
         SendMessageW(hwnd, WM_SETREDRAW, 0, 0);
         Some(RedrawGuard {
             hwnd,
-            frozen: &self.redraw_frozen,
+            settings: self,
         })
     }
 
     unsafe fn layout_shell(&self) {
-        let form = self.form.borrow();
-        let f = form.as_ref().unwrap();
+        let form = self.form.borrow_mut().take();
+        let Some(f) = form else {
+            return;
+        };
+        let hwnd = f.hwnd;
         f.control(
             WINDOW_TITLE,
             "STATIC",
@@ -238,7 +294,7 @@ impl Settings {
             (39, 0, 200, 31),
         );
         f.button(MINIMIZE, "−", (628, 0, 46, 31));
-        f.button(IDCANCEL, "×", (674, 0, 46, 31));
+        f.button(CLOSE_WINDOW, "×", (674, 0, 46, 31));
         for (i, title) in TITLES.into_iter().enumerate() {
             f.button(NAV + i as i32, title, (8, 40 + i as i32 * 44, 152, 40));
         }
@@ -252,12 +308,18 @@ impl Settings {
         let title = f.heading(TITLES[self.page.get()], (192, 44, 504, 34));
         SetWindowLongPtrW(title, GWLP_ID, PAGE_TITLE as isize);
         f.control(STATUS, "STATIC", "", SS_CENTERIMAGE, (192, 458, 504, 34));
+        if self.bound_to(hwnd) {
+            self.form.replace(Some(f));
+        }
     }
 
     unsafe fn layout_page(&self) {
-        let form = self.form.borrow();
-        let f = form.as_ref().unwrap();
-        let cfg = &(*self.app).config;
+        let cfg = (*self.app).config.clone();
+        let form = self.form.borrow_mut().take();
+        let Some(f) = form else {
+            return;
+        };
+        let hwnd = f.hwnd;
         match self.page.get() {
             0 => {
                 f.label("开机自启", (208, 94, 360, 27));
@@ -364,15 +426,15 @@ impl Settings {
                     (208, 133, 472, 28),
                 );
                 f.button(OCR_CLEAR, "立即清理缓存", (550, 174, 130, 28));
-                self.update_ocr(f);
+                self.update_ocr(&f);
             }
             3 => {
-                f.label("历史存储目录", (208, 93, 470, 24));
-                f.edit(CLIP_PATH, &cfg.clipboard_dir, (208, 119, 262, 28));
-                f.button(CLIP_BROWSE, "浏览…", (478, 119, 62, 28));
-                f.button(CLIP_OPEN, "打开目录", (548, 119, 76, 28));
-                f.button(CLIP_SAVE, "保存", (632, 119, 48, 28));
-                f.label("空间上限", (208, 161, 450, 24));
+                f.label("历史存储目录", (208, 89, 88, 28));
+                f.edit(CLIP_PATH, &cfg.clipboard_dir, (300, 89, 170, 28));
+                f.button(CLIP_BROWSE, "浏览…", (478, 89, 62, 28));
+                f.button(CLIP_OPEN, "打开目录", (548, 89, 76, 28));
+                f.button(CLIP_SAVE, "保存", (632, 89, 48, 28));
+                f.label("空间上限", (208, 128, 68, 28));
                 for (i, label) in ["256 MB", "512 MB", "1 GB", "2 GB", "5 GB"]
                     .into_iter()
                     .enumerate()
@@ -380,35 +442,25 @@ impl Settings {
                     f.button(
                         CAPACITY + i as i32,
                         label,
-                        (208 + i as i32 * 94, 185, 86, 28),
+                        (280 + i as i32 * 81, 128, 76, 28),
                     );
                 }
-                f.label("自定义", (208, 219, 64, 28));
+                f.label("自定义", (208, 158, 64, 28));
                 f.edit(
                     CLIP_LIMIT,
                     &cfg.clipboard_limit_mb.to_string(),
-                    (276, 219, 88, 28),
+                    (276, 158, 88, 28),
                 );
-                f.label("MB", (370, 219, 35, 28));
-                f.button(LIMIT_SAVE, "保存上限", (408, 219, 100, 28));
-                f.label("淘汰时跳过收藏项", (208, 266, 430, 28));
-                f.button(SKIP, "淘汰时跳过收藏项", (644, 270, 36, 20));
-                f.control(CLIP_USED, "STATIC", "", SS_CENTERIMAGE, (208, 300, 314, 28));
-                f.button(CLIP_CLEAR, "清空未收藏历史", (536, 300, 144, 28));
-                f.control(CLIP_NOTE, "STATIC", "", SS_CENTERIMAGE, (208, 333, 472, 24));
-                f.button(RULE_PREV, "‹", (208, 371, 28, 25));
-                f.button(RULE_NEXT, "›", (241, 371, 28, 25));
-                f.control(RULE_CURRENT, "STATIC", "", SS_CENTERIMAGE, (278, 368, 326, 21));
-                f.control(RULE_FOLLOWING, "STATIC", "", SS_CENTERIMAGE, (278, 389, 326, 20));
-                f.button(RULE_DELETE, "删除规则", (608, 371, 72, 25));
-                f.edit(RULE_NAME, "", (208, 415, 144, 28));
-                let cue = wide("进程名（如 xshell.exe）");
-                SendDlgItemMessageW(f.hwnd, RULE_NAME, windows_sys::Win32::UI::Controls::EM_SETCUEBANNER, 0, cue.as_ptr() as isize);
-                for (i, key) in PasteKey::ALL.into_iter().enumerate() {
-                    f.button(RULE_KEY + i as i32, key.label(), (359 + i as i32 * 87, 415, 82, 28));
+                f.label("MB", (370, 158, 35, 28));
+                f.button(LIMIT_SAVE, "保存上限", (408, 158, 100, 28));
+                f.label("淘汰时跳过收藏项", (208, 195, 112, 24));
+                f.button(SKIP, "淘汰时跳过收藏项", (324, 197, 36, 20));
+                f.control(CLIP_USED, "STATIC", "", SS_CENTERIMAGE, (368, 195, 178, 24));
+                f.button(CLIP_CLEAR, "清空未收藏历史", (552, 195, 128, 24));
+                f.control(CLIP_NOTE, "STATIC", "", SS_CENTERIMAGE, (208, 219, 472, 18));
+                if let Err(error) = rules_win::layout(self, &f) {
+                    self.report(f.hwnd, &error, ERROR_TEXT);
                 }
-                f.button(RULE_SAVE, "添加", (621, 415, 59, 28));
-                self.update_rules(f.hwnd);
                 self.update_clipboard(f.hwnd);
             }
             4 => {
@@ -513,6 +565,9 @@ impl Settings {
             }
             _ => unreachable!(),
         }
+        if self.bound_to(hwnd) {
+            self.form.replace(Some(f));
+        }
     }
 
     unsafe fn switch_page(&self, hwnd: HWND, page: usize) {
@@ -520,18 +575,47 @@ impl Settings {
         if self.page.get() == page {
             return;
         }
+        if self.page.get() == 3 {
+            rules_win::leave(self);
+        }
         let _redraw = self.freeze_redraw(hwnd);
-        self.form.borrow().as_ref().unwrap().clear_except(|id| {
-            matches!(
-                id,
-                WINDOW_TITLE | MINIMIZE | IDCANCEL | VERSION_LABEL | PAGE_TITLE | STATUS
-            ) || (NAV..NAV + TITLES.len() as i32).contains(&id)
-        });
+        if !self.bound_to(hwnd) {
+            return;
+        }
+        let form = self.form.borrow_mut().take();
+        if let Some(f) = form {
+            f.clear_except(|id| {
+                matches!(
+                    id,
+                    WINDOW_TITLE | MINIMIZE | CLOSE_WINDOW | VERSION_LABEL | PAGE_TITLE | STATUS
+                ) || (NAV..NAV + TITLES.len() as i32).contains(&id)
+            });
+            if self.bound_to(hwnd) {
+                self.form.replace(Some(f));
+            } else {
+                return;
+            }
+        }
+        if !self.bound_to(hwnd) {
+            return;
+        }
         self.page.set(page);
         SetDlgItemTextW(hwnd, PAGE_TITLE, wide(TITLES[page]).as_ptr());
+        if !self.bound_to(hwnd) {
+            return;
+        }
         self.report(hwnd, "", INK);
         self.layout_page();
+        if !self.bound_to(hwnd) {
+            return;
+        }
         SetFocus(GetDlgItem(hwnd, NAV + page as i32));
+        if !self.bound_to(hwnd) {
+            return;
+        }
+        if page == 3 {
+            self.show_page_default_status(hwnd);
+        }
         if page == 1 {
             let app = &*self.app;
             if [
@@ -585,16 +669,18 @@ impl Settings {
         if self.page.get() != 4 {
             return;
         }
-        let awake = &(*self.app).awake;
-        let (status, button) = if awake.active() {
-            (
-                awake
-                    .countdown()
-                    .map_or("永久保持唤醒".into(), |time| format!("剩余 {time}")),
-                "停止",
-            )
-        } else {
-            ("当前未启用保持唤醒".into(), "立即唤醒")
+        let (status, button) = {
+            let awake = &(*self.app).awake;
+            if awake.active() {
+                (
+                    awake
+                        .countdown()
+                        .map_or("永久保持唤醒".into(), |time| format!("剩余 {time}")),
+                    "停止",
+                )
+            } else {
+                ("当前未启用保持唤醒".into(), "立即唤醒")
+            }
         };
         if form::window_text(GetDlgItem(hwnd, AWAKE_STATE)) != status {
             SetDlgItemTextW(hwnd, AWAKE_STATE, wide(&status).as_ptr());
@@ -609,16 +695,16 @@ impl Settings {
         if self.page.get() != 1 {
             return;
         }
-        let cfg = &(*self.app).config;
-        for (i, shortcut) in [
-            cfg.shortcut,
-            cfg.search_shortcut,
-            cfg.launcher_shortcut,
-            cfg.record_shortcut,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let shortcuts = {
+            let cfg = &(*self.app).config;
+            [
+                cfg.shortcut,
+                cfg.search_shortcut,
+                cfg.launcher_shortcut,
+                cfg.record_shortcut,
+            ]
+        };
+        for (i, shortcut) in shortcuts.into_iter().enumerate() {
             let title = if self.record.get() == Some(i) {
                 "按下组合键…".into()
             } else {
@@ -641,17 +727,19 @@ impl Settings {
         if control.is_null() {
             return;
         }
-        let app = &*self.app;
-        let text = if app.config.direct_mods == DirectMods::None {
-            "已关闭（按面板热键唤出后再按键）".into()
-        } else {
-            let total = app.hotkey.direct_total;
-            let failed = app.hotkey.direct_failed;
-            let active = total.saturating_sub(failed);
-            if failed == 0 {
-                format!("已开启全局直达（{active} / {total} 个已绑键位生效）")
+        let text = {
+            let app = &*self.app;
+            if app.config.direct_mods == DirectMods::None {
+                "已关闭（按面板热键唤出后再按键）".to_owned()
             } else {
-                format!("已开启全局直达（{active} / {total} 个生效，{failed} 个被系统占用）")
+                let total = app.hotkey.direct_total;
+                let failed = app.hotkey.direct_failed;
+                let active = total.saturating_sub(failed);
+                if failed == 0 {
+                    format!("已开启全局直达（{active} / {total} 个已绑键位生效）")
+                } else {
+                    format!("已开启全局直达（{active} / {total} 个生效，{failed} 个被系统占用）")
+                }
             }
         };
         if form::window_text(control) != text {
@@ -705,34 +793,6 @@ impl Settings {
             SetDlgItemTextW(hwnd, CLIP_NOTE, wide(&snapshot.note).as_ptr());
         }
         EnableWindow(GetDlgItem(hwnd, CLIP_CLEAR), i32::from(snapshot.total != 0));
-    }
-
-    unsafe fn rule_names(&self) -> Vec<&str> {
-        let config = &(*self.app).config;
-        let mut names: Vec<_> = config.paste_rules.keys().map(String::as_str)
-            .chain(PasteKey::DEFAULTS.map(|(name, _)| name))
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-        names
-    }
-
-    unsafe fn update_rules(&self, hwnd: HWND) {
-        let names = self.rule_names();
-        let index = self.rule_index.get().min(names.len() - 1);
-        self.rule_index.set(index);
-        let cfg = &(*self.app).config;
-        let name = names[index];
-        let custom = cfg.paste_rules.contains_key(name);
-        let label = format!("›  {}  {}  ({}/{})", name, cfg.paste_key(name).label(), index + 1, names.len());
-        let following = names.get(index + 1).map_or_else(String::new, |name| {
-            format!("    {}  {}", name, cfg.paste_key(name).label())
-        });
-        SetDlgItemTextW(hwnd, RULE_CURRENT, wide(&label).as_ptr());
-        SetDlgItemTextW(hwnd, RULE_FOLLOWING, wide(&following).as_ptr());
-        EnableWindow(GetDlgItem(hwnd, RULE_DELETE), i32::from(custom));
-        EnableWindow(GetDlgItem(hwnd, RULE_PREV), i32::from(index != 0));
-        EnableWindow(GetDlgItem(hwnd, RULE_NEXT), i32::from(index + 1 < names.len()));
     }
 
     unsafe fn clipboard_change(
@@ -910,13 +970,21 @@ impl Settings {
             }
             OCR_CLEAR => {
                 ocr::clear_cache()?;
-                self.update_ocr(self.form.borrow().as_ref().unwrap());
+                let form = self.form.borrow_mut().take();
+                if let Some(f) = form {
+                    self.update_ocr(&f);
+                    if self.bound_to(hwnd) {
+                        self.form.replace(Some(f));
+                    } else {
+                        return Ok(());
+                    }
+                }
             }
             CLIP_BROWSE => {
                 if let Some(path) = system::folder(hwnd)? {
                     let path = config::clipboard_path(&path)?;
                     self.clipboard_change(hwnd, |cfg| cfg.clipboard_dir = path.clone())?;
-                    self.form.borrow().as_ref().unwrap().set(CLIP_PATH, &path);
+                    SetDlgItemTextW(hwnd, CLIP_PATH, wide(&path).as_ptr());
                 }
             }
             CLIP_OPEN => {
@@ -935,7 +1003,7 @@ impl Settings {
                 system::open(hwnd, &path.display().to_string())?;
             }
             CLIP_SAVE => {
-                let path = self.form.borrow().as_ref().unwrap().get(CLIP_PATH);
+                let path = form::window_text(GetDlgItem(hwnd, CLIP_PATH));
                 let path = config::clipboard_path(&path)?;
                 self.clipboard_change(hwnd, |cfg| cfg.clipboard_dir = path)?;
                 self.report(hwnd, "目录已保存。", TEAL);
@@ -943,42 +1011,13 @@ impl Settings {
             id if (CAPACITY..CAPACITY + 5).contains(&id) => {
                 let limit = CAPACITIES[(id - CAPACITY) as usize];
                 self.clipboard_change(hwnd, |cfg| cfg.clipboard_limit_mb = limit)?;
-                self.form
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .set(CLIP_LIMIT, &limit.to_string());
+                SetDlgItemTextW(hwnd, CLIP_LIMIT, wide(&limit.to_string()).as_ptr());
             }
             LIMIT_SAVE => {
                 let limit =
-                    config::capacity(&self.form.borrow().as_ref().unwrap().get(CLIP_LIMIT))?;
+                    config::capacity(&form::window_text(GetDlgItem(hwnd, CLIP_LIMIT)))?;
                 self.clipboard_change(hwnd, |cfg| cfg.clipboard_limit_mb = limit)?;
                 self.report(hwnd, "空间上限已保存。", TEAL);
-            }
-            RULE_PREV | RULE_NEXT => {
-                let delta = if id == RULE_PREV { -1 } else { 1 };
-                self.rule_index.set(self.rule_index.get().saturating_add_signed(delta));
-                self.update_rules(hwnd);
-            }
-            RULE_SAVE => {
-                let name = config::process_name(&form::window_text(GetDlgItem(hwnd, RULE_NAME)))?;
-                self.change(|cfg| {
-                    cfg.paste_rules.insert(name.clone(), self.rule_key.get());
-                })?;
-                let index = self.rule_names().iter().position(|&rule| rule == name).unwrap();
-                self.rule_index.set(index);
-                SetDlgItemTextW(hwnd, RULE_NAME, wide("").as_ptr());
-                self.update_rules(hwnd);
-                self.report(hwnd, "粘贴规则已保存。", INK);
-            }
-            RULE_DELETE => {
-                let name = self.rule_names()[self.rule_index.get()].to_owned();
-                self.change(|cfg| { cfg.paste_rules.remove(&name); })?;
-                self.update_rules(hwnd);
-                self.report(hwnd, "自定义粘贴规则已删除。", INK);
-            }
-            id if (RULE_KEY..RULE_KEY + 3).contains(&id) => {
-                self.rule_key.set(PasteKey::ALL[(id - RULE_KEY) as usize]);
             }
             CLIP_CLEAR => {
                 let library = &(*self.app).clipboard;
@@ -1004,7 +1043,7 @@ impl Settings {
                 if let Some(path) = system::folder(hwnd)? {
                     let path = config::record_path(&path)?;
                     self.change(|cfg| cfg.record_dir = path.clone())?;
-                    self.form.borrow().as_ref().unwrap().set(REC_DIR, &path);
+                    SetDlgItemTextW(hwnd, REC_DIR, wide(&path).as_ptr());
                 }
             }
             REC_OPEN => {
@@ -1026,10 +1065,12 @@ impl Settings {
                         RecordFormat::Mp4 => RECORD_FPS_MP4,
                         RecordFormat::Gif => RECORD_FPS_GIF,
                     };
-                    let form = self.form.borrow();
-                    let f = form.as_ref().unwrap();
                     for (i, fps) in fps_choices.into_iter().enumerate() {
-                        f.set(REC_FPS + i as i32, &format!("{fps} fps"));
+                        SetDlgItemTextW(
+                            hwnd,
+                            REC_FPS + i as i32,
+                            wide(&format!("{fps} fps")).as_ptr(),
+                        );
                     }
                     for id in REC_FPS..REC_FPS + 3 {
                         invalidate_button(hwnd, id);
@@ -1071,9 +1112,6 @@ impl Settings {
             RUN_ADMIN => cfg.run_as_admin,
             EVERYTHING => cfg.launch_everything,
             SKIP => (*self.app).clipboard.snapshot().skip_starred,
-            id if (RULE_KEY..RULE_KEY + 3).contains(&id) => {
-                self.rule_key.get() == PasteKey::ALL[(id - RULE_KEY) as usize]
-            }
             AWAKE_DISPLAY => cfg.display,
             id if (TAB..TAB + 4).contains(&id) => {
                 cfg.tray_tab_mode.map_or(0, |tab| tab as i32 + 1) == id - TAB
@@ -1135,6 +1173,44 @@ impl Settings {
         BitBlt(target, 0, 0, w, h, surface.dc, 0, 0, SRCCOPY) != 0
     }
 
+    unsafe fn rules_card_background(
+        &self,
+        parent: HWND,
+        table: HWND,
+        target: &Surface,
+        dpi: u32,
+        page: usize,
+    ) -> bool {
+        let mut client = zeroed();
+        GetClientRect(parent, &mut client);
+        let mut origin = POINT { x: 0, y: 0 };
+        MapWindowPoints(table, parent, &mut origin, 1);
+        let Ok(mut backgrounds) = self.backgrounds.try_borrow_mut() else {
+            return false;
+        };
+        let cached = &mut backgrounds[page];
+        if cached.as_ref().is_none_or(|bg| {
+            bg.dpi != dpi || bg.surface.w != client.right || bg.surface.h != client.bottom
+        }) {
+            let Ok(surface) = Self::background(page, dpi, client) else {
+                return false;
+            };
+            *cached = Some(Background { dpi, surface });
+        }
+        let source = cached.as_ref().unwrap().surface.dc;
+        BitBlt(
+            target.dc,
+            0,
+            0,
+            target.w,
+            target.h,
+            source,
+            origin.x,
+            origin.y,
+            SRCCOPY,
+        ) != 0
+    }
+
     unsafe fn background(page: usize, d: u32, client: RECT) -> Result<Surface> {
         let r = |x, y, w, h| RECT {
             left: px(x, d),
@@ -1176,7 +1252,7 @@ impl Settings {
             0 => &[(87, 61), (151, 63), (217, 61), (282, 74), (365, 83)],
             1 => &[(88, 158), (256, 48), (314, 112)],
             2 => &[(89, 126)],
-            3 => &[(85, 68), (157, 94), (257, 101), (364, 87)],
+            3 => &[(85, 36), (125, 64), (193, 46), (243, 212)],
             4 => &[(85, 133), (230, 66)],
             _ => &[(86, 66), (160, 50), (218, 76), (302, 76), (386, 70)],
         };
@@ -1220,7 +1296,6 @@ fn command_buttons(id: i32) -> std::ops::Range<i32> {
         AUTOSTART | RUN_ADMIN | EVERYTHING | SKIP | AWAKE_DISPLAY | REC_AUTO_COPY | REC_CURSOR_RIPPLE => id..id + 1,
         id if (TAB..TAB + 4).contains(&id) => TAB..TAB + 4,
         id if (DIRECT_MODS..DIRECT_MODS + 4).contains(&id) => DIRECT_MODS..DIRECT_MODS + 4,
-        id if (RULE_KEY..RULE_KEY + 3).contains(&id) => RULE_KEY..RULE_KEY + 3,
         id if id == LIMIT_SAVE || (CAPACITY..CAPACITY + 5).contains(&id) => CAPACITY..CAPACITY + 5,
         id if (AWAKE_DURATION..AWAKE_DURATION + 7).contains(&id) => AWAKE_DURATION..AWAKE_DURATION + 7,
         id if (REC_FORMAT..REC_FORMAT + 2).contains(&id) => REC_FORMAT..REC_FORMAT + 2,
@@ -1379,8 +1454,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
                 std::io::Error::last_os_error()
             ));
         } else {
-            // WM_NCDESTROY now owns the allocation, even if initialization fails.
-            let s = &*std::mem::replace(&mut init.settings, null_mut());
+            // The raw reference moves from Init to the dialog binding.
+            let ptr = std::mem::replace(&mut init.settings, null());
+            Rc::increment_strong_count(ptr);
+            let s = Rc::from_raw(ptr);
             (*s.app).settings = hwnd;
             init.result = s.init(hwnd);
         }
@@ -1390,16 +1467,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
         }
         return 1;
     }
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Settings;
-    if ptr.is_null() {
+    let Some(settings) = window_settings(hwnd) else {
         return 0;
-    }
+    };
+    let s = settings.as_ref();
     if msg == WM_NCDESTROY {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        let s = Box::from_raw(ptr);
         let (app, owner, action) = (s.app, s.owner, s.on_close.get());
         (*app).settings = null_mut();
-        drop(s);
+        drop(Rc::from_raw(Rc::as_ptr(&settings)));
+        drop(settings);
         if let Err(err) = (*app).refresh(owner) {
             eprintln!("{err}");
         }
@@ -1408,24 +1485,36 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
         }
         return 0;
     }
+    if msg == WM_COMMAND && (w & 0xffff) as i32 == IDCANCEL {
+        if s.page.get() == 3 && rules_win::escape_layer(s, hwnd) {
+            return 1;
+        }
+        if !s.in_command.get() {
+            s.on_close.set(None);
+            if let Err(err) = destroy(hwnd) {
+                s.on_close.set(None);
+                s.report(hwnd, &err, ERROR_TEXT);
+            }
+        }
+        return 1;
+    }
     let action = match (msg, w) {
         (WM_CLOSE, _) => Some(None),
-        (WM_COMMAND, w) if w == IDCANCEL as usize => Some(None),
+        (WM_COMMAND, w) if w == CLOSE_WINDOW as usize => Some(None),
         (WM_COMMAND, w) if w == MANAGE as usize => Some(Some(Action::Launcher)),
         (WM_COMMAND, w) if w == REC_START as usize => Some(Some(Action::Record)),
         _ => None,
     };
     if let Some(action) = action {
-        if !(*ptr).in_command.get() {
-            (*ptr).on_close.set(action);
+        if !s.in_command.get() {
+            s.on_close.set(action);
             if let Err(err) = destroy(hwnd) {
-                (*ptr).on_close.set(None);
-                (*ptr).report(hwnd, &err, ERROR_TEXT);
+                s.on_close.set(None);
+                s.report(hwnd, &err, ERROR_TEXT);
             }
         }
         return 1;
     }
-    let s = &*ptr;
     match msg {
         WM_COMMAND if w >> 16 == 0 => {
             // The COM folder picker dispatches messages while the command still uses Settings.
@@ -1462,8 +1551,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
             1
         }
         WM_TIMER if w == HOVER => {
-            if let Some(f) = s.form.borrow().as_ref() {
+            let form = s.form.borrow_mut().take();
+            if let Some(f) = form {
                 f.update_hover();
+                if s.bound_to(hwnd) {
+                    s.form.replace(Some(f));
+                } else {
+                    return 0;
+                }
             }
             1
         }
@@ -1485,9 +1580,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
             let (x, y) = shell::point(l);
             let mut p = POINT { x, y };
             ScreenToClient(hwnd, &mut p);
-            if s.form.borrow().as_ref().is_some_and(|f| {
-                p.x >= 0 && p.x < px(628, f.dpi) && p.y >= 0 && p.y < px(32, f.dpi)
-            }) {
+            let dpi = s.form.borrow().as_ref().map(|f| f.dpi).unwrap_or(96);
+            if p.x >= 0 && p.x < px(628, dpi) && p.y >= 0 && p.y < px(32, dpi) {
                 SetWindowLongPtrW(hwnd, DWLP_MSGRESULT as i32, HTCAPTION as isize);
                 1
             } else {
@@ -1496,16 +1590,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
         }
         WM_DRAWITEM => {
             let item = &*(l as *const DRAWITEMSTRUCT);
-            if let Some(f) = s.form.borrow().as_ref() {
+            let dpi = s.form.borrow().as_ref().map(|f| f.dpi).unwrap_or(0);
+            if dpi > 0 {
                 let id = item.CtlID as i32;
                 let selected = s.button_selected(id);
-                if matches!(id, MINIMIZE | IDCANCEL) {
-                    draw_caption_button(item, id == IDCANCEL);
+                if matches!(id, MINIMIZE | CLOSE_WINDOW) {
+                    draw_caption_button(item, id == CLOSE_WINDOW);
                 } else if matches!(
                     id,
                     AUTOSTART | RUN_ADMIN | EVERYTHING | SKIP | AWAKE_DISPLAY | REC_AUTO_COPY | REC_CURSOR_RIPPLE
                 ) {
-                    draw_switch(item, f.dpi, selected);
+                    draw_switch(item, dpi, selected);
                 } else if (NAV..NAV + 6).contains(&id) {
                     let index = (id - NAV) as usize;
                     let active = index == s.page.get();
@@ -1519,7 +1614,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
                             w: width,
                             h: height,
                         };
-                        shape(&surface, area, 0, CHROME, 0, f.dpi);
+                        shape(&surface, area, 0, CHROME, 0, dpi);
                         let border = if show_keyboard_focus(item) {
                             TEAL
                         } else if active {
@@ -1528,15 +1623,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
                             0
                         };
                         let fill = if active { WHITE } else { 0 };
-                        shape(&surface, area, px(12, f.dpi), fill, border, f.dpi);
+                        shape(&surface, area, px(12, dpi), fill, border, dpi);
                         if active {
                             shape(
                                 &surface,
-                                rect(f.dpi, 1, 10, 3, 20),
-                                px(2, f.dpi),
+                                rect(dpi, 1, 10, 3, 20),
+                                px(2, dpi),
                                 TEAL,
                                 0,
-                                f.dpi,
+                                dpi,
                             );
                         }
                         let glyph = [
@@ -1549,27 +1644,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
                         ][index];
                         icon(
                             &surface,
-                            rect(f.dpi, 14, 0, 18, 40),
-                            f.dpi,
+                            rect(dpi, 14, 0, 18, 40),
+                            dpi,
                             glyph,
                             if active { TEAL } else { SECONDARY },
                         );
                         text(
                             &surface,
-                            rect(f.dpi, 42, 0, 108, 40),
+                            rect(dpi, 42, 0, 108, 40),
                             TITLES[index],
                             INK,
                             13,
                             active,
                             false,
-                            f.dpi,
+                            dpi,
                         );
                         BitBlt(item.hDC, r.left, r.top, width, height, surface.dc, 0, 0, SRCCOPY);
                     }
                 } else {
                     form::draw_button(
                         item,
-                        f.dpi,
+                        dpi,
                         selected,
                         id == MANAGE
                             || id == REC_START
@@ -1577,7 +1672,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
                         (TAB..TAB + 4).contains(&id)
                             || (DIRECT_MODS..DIRECT_MODS + 4).contains(&id)
                             || (CAPACITY..CAPACITY + 5).contains(&id)
-                            || (RULE_KEY..RULE_KEY + 3).contains(&id)
                             || (AWAKE_DURATION..AWAKE_DURATION + 7).contains(&id)
                             || id == REC_START
                             || (REC_FORMAT..REC_FORMAT + 2).contains(&id)
@@ -1590,11 +1684,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
             1
         }
         WM_ERASEBKGND => {
-            if s.form
-                .borrow()
-                .as_ref()
-                .is_some_and(|f| s.paint_background(hwnd, w as HDC, f.dpi))
-            {
+            let dpi = s.form.borrow().as_ref().map(|f| f.dpi).unwrap_or(0);
+            if dpi > 0 && s.paint_background(hwnd, w as HDC, dpi) {
                 SetWindowLongPtrW(hwnd, DWLP_MSGRESULT as i32, 1);
                 1
             } else {
@@ -1622,17 +1713,61 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
             );
             brush as isize
         }
+        WM_ACTIVATE => {
+            if (w & 0xffff) as u32 == WA_INACTIVE {
+                rules_win::deactivate(s);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            if s.page.get() == 3 {
+                rules_win::deactivate(s);
+            }
+            0
+        }
+        WM_CANCELMODE => {
+            if s.page.get() == 3 {
+                rules_win::deactivate(s);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            if s.page.get() == 3 {
+                rules_win::wheel(s, w, l);
+            }
+            0
+        }
         WM_DPICHANGED => {
             if s.form.borrow().is_none() {
                 return 0;
             }
-            let draft = if s.page.get() == 3 {
-                let form = s.form.borrow();
-                let f = form.as_ref().unwrap();
-                Some((f.get(CLIP_PATH), f.get(CLIP_LIMIT), f.get(RULE_NAME)))
+            let page = s.page.get();
+            let draft = if page == 3 {
+                let path = GetDlgItem(hwnd, CLIP_PATH);
+                let limit = GetDlgItem(hwnd, CLIP_LIMIT);
+                Some((
+                    if path.is_null() {
+                        String::new()
+                    } else {
+                        form::window_text(path)
+                    },
+                    if limit.is_null() {
+                        String::new()
+                    } else {
+                        form::window_text(limit)
+                    },
+                ))
             } else {
                 None
             };
+            let rule_focus = if page == 3 {
+                rules_win::capture(s)
+            } else {
+                rules_win::FocusSlot::None
+            };
+            if !s.bound_to(hwnd) {
+                return 0;
+            }
             let focus = GetFocus();
             let focused = if GetParent(focus) == hwnd {
                 GetDlgCtrlID(focus)
@@ -1640,38 +1775,74 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
                 0
             };
             s.stop_recording(hwnd);
-            let _redraw = s.freeze_redraw(hwnd);
             let dpi = w as u16 as u32;
-            s.form.borrow().as_ref().unwrap().clear();
-            if let Some(f) = s.form.borrow_mut().as_mut() {
-                f.update_dpi_keep_children(dpi);
+            {
+                let _redraw = s.freeze_redraw(hwnd);
+                if !s.bound_to(hwnd) {
+                    return 0;
+                }
+                let form = s.form.borrow_mut().take();
+                if let Some(mut f) = form {
+                    f.clear();
+                    if s.bound_to(hwnd) {
+                        f.update_dpi_keep_children(dpi);
+                        s.form.replace(Some(f));
+                    } else {
+                        return 0;
+                    }
+                }
+                s.backgrounds.replace(Default::default());
+                form::dpi_rect(hwnd, l, W, H, dpi);
+                if !s.bound_to(hwnd) {
+                    return 0;
+                }
+                s.layout_shell();
+                if !s.bound_to(hwnd) {
+                    return 0;
+                }
+                s.layout_page();
+                if !s.bound_to(hwnd) {
+                    return 0;
+                }
+                if let Some((path, limit)) = draft {
+                    SetDlgItemTextW(hwnd, CLIP_PATH, wide(&path).as_ptr());
+                    if s.bound_to(hwnd) {
+                        SetDlgItemTextW(hwnd, CLIP_LIMIT, wide(&limit).as_ptr());
+                    }
+                }
             }
-            s.backgrounds.replace(Default::default());
-            form::dpi_rect(hwnd, l, W, H, dpi);
-            s.layout_shell();
-            s.layout_page();
-            if let Some((path, limit, rule)) = draft {
-                let form = s.form.borrow();
-                let f = form.as_ref().unwrap();
-                f.set(CLIP_PATH, &path);
-                f.set(CLIP_LIMIT, &limit);
-                f.set(RULE_NAME, &rule);
+            if !s.bound_to(hwnd) {
+                return 0;
             }
-            if focused > 0 {
-                SetFocus(GetDlgItem(hwnd, focused));
+            if page == 3 {
+                rules_win::restore(s, rule_focus);
+            }
+            if rule_focus == rules_win::FocusSlot::None && focused > 0 {
+                let target = GetDlgItem(hwnd, focused);
+                if !target.is_null() {
+                    SetFocus(target);
+                }
             }
             1
         }
         WM_MOVE | WM_SIZE | WM_SHOWWINDOW | WM_WINDOWPOSCHANGED => {
-            if let Ok(mut form) = s.form.try_borrow_mut() {
-                if let Some(f) = form.as_mut() {
-                    let visible = if msg == WM_SHOWWINDOW {
-                        Some(w != 0)
-                    } else {
-                        s.redraw_frozen.get().then_some(true)
-                    };
-                    if let Err(err) = f.sync(visible) {
-                        eprintln!("{err}");
+            let form = s
+                .form
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut cell| cell.take());
+            if let Some(mut f) = form {
+                let visible = if msg == WM_SHOWWINDOW {
+                    Some(w != 0)
+                } else {
+                    s.redraw_frozen.get().then_some(true)
+                };
+                if let Err(err) = f.sync(visible) {
+                    eprintln!("{err}");
+                }
+                if s.bound_to(hwnd) {
+                    if let Ok(mut cell) = s.form.try_borrow_mut() {
+                        *cell = Some(f);
                     }
                 }
             }
@@ -1682,7 +1853,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
 }
 
 unsafe fn focus(hwnd: HWND, clipboard: bool) {
-    let s = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Settings);
+    let Some(s) = window_settings(hwnd) else {
+        return;
+    };
     let Some(_guard) = s.enter_command() else {
         return;
     };
@@ -1691,9 +1864,13 @@ unsafe fn focus(hwnd: HWND, clipboard: bool) {
     if switch_page {
         s.switch_page(hwnd, 3);
     }
-    ShowWindow(hwnd, SW_RESTORE);
-    SetForegroundWindow(hwnd);
-    if switch_page || first_show {
+    if s.bound_to(hwnd) {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+    if s.bound_to(hwnd) {
+        SetForegroundWindow(hwnd);
+    }
+    if (switch_page || first_show) && s.bound_to(hwnd) {
         SetFocus(GetDlgItem(hwnd, NAV + s.page.get() as i32));
     }
 }
@@ -1756,7 +1933,7 @@ pub unsafe fn show(owner: HWND, app: *mut Resident, anchor: HWND, clipboard: boo
         focus(hwnd, clipboard);
         return Ok(());
     }
-    let settings = Box::new(Settings {
+    let settings = Rc::new(Settings {
         owner,
         anchor,
         app,
@@ -1767,8 +1944,7 @@ pub unsafe fn show(owner: HWND, app: *mut Resident, anchor: HWND, clipboard: boo
         button_proc: Cell::new(None),
         autorun: Cell::new(false),
         elevated: security::elevated()?,
-        rule_index: Cell::new(0),
-        rule_key: Cell::new(PasteKey::CtrlV),
+        rules: RefCell::new(rules_win::Rules::default()),
         form: RefCell::new(None),
         backgrounds: RefCell::new(Default::default()),
         redraw_frozen: Cell::new(false),
@@ -1780,7 +1956,7 @@ pub unsafe fn show(owner: HWND, app: *mut Resident, anchor: HWND, clipboard: boo
         return Err("无法创建设置中心背景画刷。".into());
     }
     let mut init = Init {
-        settings: Box::into_raw(settings),
+        settings: Rc::into_raw(settings),
         result: Ok(()),
     };
     // Present the child HWND paints together with the dialog background.
@@ -1791,7 +1967,7 @@ pub unsafe fn show(owner: HWND, app: *mut Resident, anchor: HWND, clipboard: boo
         WS_EX_COMPOSITED,
     );
     if !init.settings.is_null() {
-        drop(Box::from_raw(init.settings));
+        drop(Rc::from_raw(init.settings));
     }
     init.result?;
     let hwnd = dialog?;

@@ -1,6 +1,6 @@
 use super::{
     binding::{binding_key, default_binding, local_absolute, Binding},
-    hotkey::{any_conflict, conflict, Shortcut, DEFAULT, RECORD_DEFAULT, SEARCH_DEFAULT},
+    hotkey::{any_conflict, conflict, Shortcut, DEFAULT, QUICK_CLIP_DEFAULT, RECORD_DEFAULT, SEARCH_DEFAULT},
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -266,6 +266,7 @@ pub(crate) struct Config {
     pub search_shortcut: Option<Shortcut>,
     pub launcher_shortcut: Option<Shortcut>,
     pub record_shortcut: Option<Shortcut>,
+    pub quick_clip_shortcut: Option<Shortcut>,
     pub direct_mods: DirectMods,
     pub display: bool,
     pub run_as_admin: bool,
@@ -321,6 +322,7 @@ impl Default for Config {
             search_shortcut: Some(SEARCH_DEFAULT),
             launcher_shortcut: None,
             record_shortcut: Some(RECORD_DEFAULT),
+            quick_clip_shortcut: Some(QUICK_CLIP_DEFAULT),
             direct_mods: DirectMods::Alt,
             display: false,
             run_as_admin: false,
@@ -377,9 +379,57 @@ impl Config {
             .unwrap_or(PasteKey::CtrlV)
     }
 
+    pub fn builtin_paste_key(name: &str) -> Option<PasteKey> {
+        PasteKey::DEFAULTS
+            .into_iter()
+            .find_map(|(builtin, key)| (builtin == name).then_some(key))
+    }
+
+    pub fn set_paste_rule(&mut self, name: &str, key: PasteKey) {
+        // 内置进程选回默认键时移除显式覆盖，其余情况（含普通进程 Ctrl+V）都显式落盘。
+        if Self::builtin_paste_key(name) == Some(key) {
+            self.paste_rules.remove(name);
+        } else {
+            self.paste_rules.insert(name.to_owned(), key);
+        }
+    }
+
+    pub fn delete_paste_rule(&mut self, name: &str) {
+        // 内置进程删除后必须保留 ctrl_v 覆盖，否则重启会重新回到 Shift+Insert。
+        if Self::builtin_paste_key(name).is_some() {
+            self.paste_rules.insert(name.to_owned(), PasteKey::CtrlV);
+        } else {
+            self.paste_rules.remove(name);
+        }
+    }
+
+    pub fn restore_paste_rule(&mut self, name: &str) {
+        self.paste_rules.remove(name);
+    }
+
+    pub fn restore_builtin_paste_rules(&mut self) {
+        for (name, _) in PasteKey::DEFAULTS {
+            self.paste_rules.remove(name);
+        }
+    }
+
+    pub fn clear_paste_rules(&mut self) {
+        self.paste_rules.clear();
+    }
+
     fn default_record_shortcut(&self) -> Option<Shortcut> {
         let existing = [self.shortcut, self.search_shortcut, self.launcher_shortcut];
         (!existing.contains(&Some(RECORD_DEFAULT))).then_some(RECORD_DEFAULT)
+    }
+
+    fn default_quick_clip_shortcut(&self) -> Option<Shortcut> {
+        let existing = [
+            self.shortcut,
+            self.search_shortcut,
+            self.launcher_shortcut,
+            self.record_shortcut,
+        ];
+        (!existing.contains(&Some(QUICK_CLIP_DEFAULT))).then_some(QUICK_CLIP_DEFAULT)
     }
 
     fn version(text: &str) -> Option<&str> {
@@ -429,6 +479,7 @@ impl Config {
                 }
                 "search_shortcut" => return Err(format!("无效的配置项：{key}")),
                 "record_shortcut" if matches!(version, Some("4" | "5")) => config.record_shortcut = shortcut()?,
+                "quick_clip_shortcut" if version == Some("5") => config.quick_clip_shortcut = shortcut()?,
                 "record_dir" if matches!(version, Some("4" | "5")) => config.record_dir = record_path(value)?,
                 "record_format" if matches!(version, Some("4" | "5")) => {
                     config.record_format = RecordFormat::parse(value)?
@@ -533,13 +584,17 @@ impl Config {
         if !seen.contains("record_shortcut") {
             config.record_shortcut = config.default_record_shortcut();
         }
+        if !seen.contains("quick_clip_shortcut") {
+            config.quick_clip_shortcut = config.default_quick_clip_shortcut();
+        }
         if any_conflict(&[
             config.shortcut,
             config.search_shortcut,
             config.launcher_shortcut,
             config.record_shortcut,
+            config.quick_clip_shortcut,
         ]) {
-            return Err("搜索框、截图、录屏与键盘面板热键必须两两不同。".into());
+            return Err("搜索框、截图、录屏、快速剪辑与键盘面板热键必须两两不同。".into());
         }
         Ok(config)
     }
@@ -580,6 +635,7 @@ impl Config {
                     config.launcher_shortcut = None;
                 }
                 config.record_shortcut = config.default_record_shortcut();
+                config.quick_clip_shortcut = config.default_quick_clip_shortcut();
                 config.save_to(&path)?;
                 Ok(config)
             }
@@ -599,13 +655,14 @@ impl Config {
             })
         };
         let mut text = format!(
-            "version=5\nrun_as_admin={}\nlaunch_everything={}\nshortcut={}\nsearch_shortcut={}\nlauncher_shortcut={}\nrecord_shortcut={}\ndirect_mods={}\nkeep_display_on={}\ntray_tab_mode={}\ntray_last_tab={}\nclipboard_dir={}\nclipboard_limit_mb={}\nclipboard_skip_starred={}\nawake_default_minutes={}\nrecord_dir={}\nrecord_format={}\nrecord_fps={}\nrecord_quality={}\nrecord_audio={}\nrecord_countdown={}\nrecord_auto_copy={}\nrecord_cursor_ripple={}\n",
+            "version=5\nrun_as_admin={}\nlaunch_everything={}\nshortcut={}\nsearch_shortcut={}\nlauncher_shortcut={}\nrecord_shortcut={}\nquick_clip_shortcut={}\ndirect_mods={}\nkeep_display_on={}\ntray_tab_mode={}\ntray_last_tab={}\nclipboard_dir={}\nclipboard_limit_mb={}\nclipboard_skip_starred={}\nawake_default_minutes={}\nrecord_dir={}\nrecord_format={}\nrecord_fps={}\nrecord_quality={}\nrecord_audio={}\nrecord_countdown={}\nrecord_auto_copy={}\nrecord_cursor_ripple={}\n",
             self.run_as_admin,
             self.launch_everything,
             shortcut(self.shortcut),
             shortcut(self.search_shortcut),
             shortcut(self.launcher_shortcut),
             shortcut(self.record_shortcut),
+            shortcut(self.quick_clip_shortcut),
             self.direct_mods.name(),
             self.display,
             self.tray_tab_mode.map_or("remember", Tab::name),
@@ -933,6 +990,89 @@ mod tests {
             let config = Config::load_from(dir.path()).unwrap();
             assert_eq!(config.shortcut, Some(RECORD_DEFAULT));
             assert_eq!(config.record_shortcut, None);
+        }
+    }
+
+    #[test]
+    fn rule_helpers_preserve_v5_protocol_and_custom_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("KeyMint/config.ini");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+
+        let mut config = Config::default();
+        assert_eq!(config.paste_key("finalshell.exe"), PasteKey::ShiftInsert);
+        assert_eq!(config.paste_key("xshell.exe"), PasteKey::ShiftInsert);
+        assert_eq!(config.paste_key("other.exe"), PasteKey::CtrlV);
+
+        config.set_paste_rule("finalshell.exe", PasteKey::CtrlV);
+        config.set_paste_rule("xshell.exe", PasteKey::CtrlShiftV);
+        config.set_paste_rule("custom.exe", PasteKey::CtrlV);
+        assert_eq!(config.paste_rules.get("finalshell.exe"), Some(&PasteKey::CtrlV));
+        assert_eq!(config.paste_rules.get("xshell.exe"), Some(&PasteKey::CtrlShiftV));
+        assert_eq!(config.paste_rules.get("custom.exe"), Some(&PasteKey::CtrlV));
+        config.save_to(&path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("paste_rule.finalshell.exe=ctrl_v\n"));
+        assert!(saved.contains("paste_rule.custom.exe=ctrl_v\n"));
+        assert!(saved.contains("quick_clip_shortcut="));
+        assert!(Config::load_from(dir.path()).unwrap() == config);
+
+        // 选回内置默认键移除显式覆盖；旧协议里显式同默认仍可读取并原样保留。
+        config.set_paste_rule("finalshell.exe", PasteKey::ShiftInsert);
+        assert!(!config.paste_rules.contains_key("finalshell.exe"));
+        let explicit_default = Config::parse(
+            "version=5\npaste_rule.xshell.exe=shift_insert\npaste_rule.old.exe=ctrl_v\n",
+        )
+        .unwrap();
+        assert_eq!(explicit_default.paste_rules.get("xshell.exe"), Some(&PasteKey::ShiftInsert));
+        assert_eq!(explicit_default.paste_key("xshell.exe"), PasteKey::ShiftInsert);
+        assert_eq!(explicit_default.paste_key("old.exe"), PasteKey::CtrlV);
+        let legacy_hash = Config::parse("version=5\npaste_rule.old#tool.exe=ctrl_v\n").unwrap();
+        assert_eq!(legacy_hash.paste_key("old#tool.exe"), PasteKey::CtrlV);
+
+        // 普通规则删除直接移除；内置规则删除落 ctrl_v。
+        config.delete_paste_rule("custom.exe");
+        assert!(!config.paste_rules.contains_key("custom.exe"));
+        config.delete_paste_rule("xshell.exe");
+        assert_eq!(config.paste_rules.get("xshell.exe"), Some(&PasteKey::CtrlV));
+        assert_eq!(config.paste_key("xshell.exe"), PasteKey::CtrlV);
+        config.save_to(&path).unwrap();
+        let reloaded = Config::load_from(dir.path()).unwrap();
+        assert_eq!(reloaded.paste_rules.get("xshell.exe"), Some(&PasteKey::CtrlV));
+        assert!(reloaded == config);
+
+        // 单恢复与恢复内置保留普通规则。
+        config.restore_paste_rule("xshell.exe");
+        assert!(!config.paste_rules.contains_key("xshell.exe"));
+        assert_eq!(config.paste_key("xshell.exe"), PasteKey::ShiftInsert);
+        config.set_paste_rule("finalshell.exe", PasteKey::CtrlV);
+        config.set_paste_rule("xshell.exe", PasteKey::CtrlShiftV);
+        config.set_paste_rule("keep.exe", PasteKey::CtrlShiftV);
+        config.restore_builtin_paste_rules();
+        assert!(!config.paste_rules.contains_key("finalshell.exe"));
+        assert!(!config.paste_rules.contains_key("xshell.exe"));
+        assert_eq!(config.paste_rules.get("keep.exe"), Some(&PasteKey::CtrlShiftV));
+
+        // 恢复默认只清规则，不改动其他配置字段（含快速剪辑 Alt+J）。
+        config.clipboard_limit_mb = 512;
+        config.launch_everything = false;
+        config.direct_mods = DirectMods::CtrlAlt;
+        let qc = config.quick_clip_shortcut;
+        config.clear_paste_rules();
+        assert!(config.paste_rules.is_empty());
+        assert_eq!(config.clipboard_limit_mb, 512);
+        assert!(!config.launch_everything);
+        assert_eq!(config.direct_mods, DirectMods::CtrlAlt);
+        assert_eq!(config.quick_clip_shortcut, qc);
+
+        // 非法键值与规范化后的重名都拒绝。
+        for bad in [
+            "version=5\npaste_rule.app.exe=alt_tab\n",
+            "version=5\npaste_rule.app.exe=\n",
+            "version=5\npaste_rule.app.exe=ctrl_v\npaste_rule.APP=ctrl_v\n",
+            "version=5\npaste_rule.XShell=ctrl_v\npaste_rule.xshell.exe=ctrl_shift_v\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
         }
     }
 }

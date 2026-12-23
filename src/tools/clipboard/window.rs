@@ -2,7 +2,9 @@ use super::{
     codec::{pixels, Entry, Kind},
     cone::Hover,
     history_actions::{
-        action_buttons, default_filename, status_color, Hit, PasteRequest, PasteRequests,
+        action_buttons, default_filename, edit_action, late_focus, search_enter_allowed,
+        should_post_focus, status_color, Activation, CharPairs, EditAction, EditControl,
+        FocusPlace, FocusRequests, Hit, LateFocus, Modifiers, PasteRequest, PasteRequests,
     },
     service::{self, EntryKey, Library, Preview, StoreData, StoreReply},
     store::{self, Row},
@@ -30,7 +32,7 @@ use std::{
 use windows_sys::Win32::{
     System::SystemInformation::GetLocalTime,
     UI::{
-        Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, WM_MOUSELEAVE},
+        Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSELEAVE},
         Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
     },
 };
@@ -42,6 +44,7 @@ const DETAIL: i32 = 2;
 const CLOCK: usize = 1;
 const HOVER_TIMER: usize = 2;
 const EDIT_KEY: u32 = WM_APP + 1;
+const FOCUS_FALLBACK: u32 = WM_APP + 2;
 const SAVE_KEY: usize = b'S' as usize;
 const CHROME: u32 = 0xFFEEF4F2;
 const PAGE: u32 = 0xFFF5F8F7;
@@ -55,6 +58,41 @@ const RED_BG: u32 = 0xFFF0D8D4;
 
 type Reply<T> = mpsc::Receiver<Result<T>>;
 type Paste = Rc<dyn Fn(u32, &mut Form) -> Result<()>>;
+
+#[derive(Clone, Copy)]
+struct PickUi {
+    focus_parent: bool,
+    hide_detail: bool,
+    show_detail: bool,
+}
+
+impl PickUi {
+    const fn new() -> Self {
+        Self {
+            focus_parent: false,
+            hide_detail: false,
+            show_detail: false,
+        }
+    }
+}
+
+thread_local! {
+    static PICK_UI: std::cell::Cell<PickUi> = const { std::cell::Cell::new(PickUi::new()) };
+    static PICK_UI_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn update_pick_ui(update: impl FnOnce(&mut PickUi)) {
+    PICK_UI.with(|slot| {
+        let mut ui = slot.get();
+        update(&mut ui);
+        slot.set(ui);
+    });
+}
+
+enum ActivateUi {
+    None,
+    Minimize,
+}
 
 enum PendingSave {
     Reading(StoreReply<Entry>),
@@ -146,6 +184,7 @@ struct View {
     rows: Vec<Row>,
     version: u64,
     request: u64,
+    published_request: u64,
     query_at: Option<Instant>,
     query: Option<(u64, StoreReply<Vec<Row>>)>,
     detail: Option<(EntryKey, StoreReply<Preview>)>,
@@ -383,7 +422,6 @@ impl View {
             wide("搜索剪贴板").as_ptr() as isize,
         );
         SendMessageW(detail, EM_SETLIMITTEXT, 0x7fff_fffe, 0);
-        ShowWindow(detail, SW_HIDE);
         for child in [search, detail] {
             let prev = SetWindowLongPtrW(child, GWLP_WNDPROC, edit_proc as *const () as isize);
             if prev == 0 {
@@ -406,6 +444,16 @@ impl View {
             self.preview_hover.keyboard((cursor.x, cursor.y));
         }
         self.pick(index, false)
+    }
+
+    unsafe fn move_pick(&mut self, down: bool) -> Result<()> {
+        let index = self.selected_index().unwrap_or(0);
+        let next = if down {
+            (index + 1).min(self.rows.len().saturating_sub(1))
+        } else {
+            index.saturating_sub(1)
+        };
+        self.keyboard_pick(next)
     }
 
     unsafe fn hover_row(&mut self, x: i32, y: i32, hit: Option<Hit>) -> Result<()> {
@@ -450,10 +498,11 @@ impl View {
         self.selected = id;
         self.preview = None;
         let edit = GetDlgItem(self.form.hwnd, DETAIL);
-        if GetFocus() == edit {
-            SetFocus(self.form.hwnd);
-        }
-        ShowWindow(edit, SW_HIDE);
+        let focus_parent = GetFocus() == edit;
+        update_pick_ui(|ui| {
+            ui.focus_parent |= focus_parent;
+            ui.hide_detail = true;
+        });
         self.detail = id
             .map(|id| self.library.preview(id).map(|r| (id, r)))
             .transpose()?;
@@ -476,7 +525,7 @@ impl View {
             Preview::Image(image) => self.preview = Some((key, image)),
             Preview::Text(text) => {
                 self.form.set(DETAIL, &text);
-                ShowWindow(GetDlgItem(self.form.hwnd, DETAIL), SW_SHOW);
+                update_pick_ui(|ui| ui.show_detail = true);
             }
             Preview::Color => {}
         }
@@ -552,6 +601,7 @@ impl View {
                 self.offset = self.offset.min(self.rows.len().saturating_sub(7));
                 let index = self.selected_index().unwrap_or(0);
                 self.pick(index, false)?;
+                self.published_request = request;
                 paint = true;
             }
         }
@@ -657,13 +707,13 @@ impl View {
             .map(|(hit, _)| hit)
     }
 
-    unsafe fn activate(&mut self, hit: Hit) -> Result<()> {
+    unsafe fn activate(&mut self, hit: Hit) -> Result<ActivateUi> {
         let hwnd = self.form.hwnd;
+        focus_cancel();
         match hit {
             Hit::Min => {
                 self.paste_requests.cancel();
-                ShowWindow(hwnd, SW_MINIMIZE);
-                self.form.sync(Some(false))?;
+                return Ok(ActivateUi::Minimize);
             }
             Hit::Close => {
                 self.paste_requests.cancel();
@@ -683,7 +733,7 @@ impl View {
             }
             Hit::Row(i) => {
                 self.list_focus = true;
-                SetFocus(hwnd);
+                update_pick_ui(|ui| ui.focus_parent = true);
                 self.cancel_hover();
                 self.pick(i, false)?;
                 self.start_copy(true)?;
@@ -709,7 +759,7 @@ impl View {
                 (self.settings)();
             }
         }
-        Ok(())
+        Ok(ActivateUi::None)
     }
 
     unsafe fn draw(&self, dc: HDC) -> Result<()> {
@@ -974,27 +1024,121 @@ unsafe fn save_key(w: WPARAM) -> bool {
             .all(|vk| GetKeyState(vk as i32) >= 0)
 }
 
+unsafe fn key_modifiers() -> Modifiers {
+    Modifiers {
+        ctrl: GetKeyState(VK_CONTROL as i32) < 0,
+        alt: GetKeyState(VK_MENU as i32) < 0,
+        shift: GetKeyState(VK_SHIFT as i32) < 0,
+        win: GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0,
+    }
+}
+
+thread_local! {
+    static CHAR_PAIRS: std::cell::Cell<CharPairs> = const { std::cell::Cell::new(CharPairs::new()) };
+    static COMPOSING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn control_bit(control: EditControl) -> u8 {
+    match control {
+        EditControl::Search => 1,
+        EditControl::Detail => 2,
+    }
+}
+
+fn set_composing(control: EditControl, composing: bool) {
+    let bit = control_bit(control);
+    COMPOSING.with(|slot| {
+        let current = slot.get();
+        slot.set(if composing {
+            current | bit
+        } else {
+            current & !bit
+        });
+    });
+}
+
+fn clear_pending(control: EditControl) {
+    CHAR_PAIRS.with(|slot| {
+        let mut pairs = slot.get();
+        pairs.clear(control);
+        slot.set(pairs);
+    });
+}
+
+fn reset_edit_state() {
+    CHAR_PAIRS.with(|slot| slot.set(CharPairs::new()));
+    COMPOSING.with(|slot| slot.set(0));
+}
+
+unsafe fn ime_composing(hwnd: HWND, control: EditControl) -> bool {
+    // IME 组合串可能短暂为空，用线程局部状态覆盖从开始到结束的整个组合期。
+    if COMPOSING.with(|slot| slot.get() & control_bit(control) != 0) {
+        return true;
+    }
+    let ctx = ImmGetContext(hwnd);
+    if ctx.is_null() {
+        return false;
+    }
+    let composing = ImmGetCompositionStringW(ctx, GCS_COMPSTR, null_mut(), 0) > 0;
+    ImmReleaseContext(hwnd, ctx);
+    composing
+}
+
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let previous = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    if msg == WM_KEYDOWN && save_key(w) {
-        if l & (1 << 30) == 0 {
-            PostMessageW(GetParent(hwnd), EDIT_KEY, w, hwnd as isize);
+    let control = if GetDlgCtrlID(hwnd) == SEARCH {
+        EditControl::Search
+    } else {
+        EditControl::Detail
+    };
+    match msg {
+        WM_IME_STARTCOMPOSITION => {
+            set_composing(control, true);
+            clear_pending(control);
         }
-        return 0;
-    }
-    if msg == WM_CHAR && w == 0x13 {
-        return 0;
-    }
-    if msg == WM_KEYDOWN && [VK_DOWN as usize, VK_ESCAPE as usize, VK_TAB as usize].contains(&w) {
-        let ctx = ImmGetContext(hwnd);
-        let composing =
-            !ctx.is_null() && ImmGetCompositionStringW(ctx, GCS_COMPSTR, null_mut(), 0) > 0;
-        if !ctx.is_null() {
-            ImmReleaseContext(hwnd, ctx);
+        WM_SETFOCUS => focus_changed(hwnd, msg, w),
+        WM_IME_ENDCOMPOSITION | WM_KILLFOCUS => {
+            set_composing(control, false);
+            clear_pending(control);
+            if msg == WM_KILLFOCUS {
+                focus_changed(hwnd, msg, w);
+            }
         }
-        if !composing && (w != VK_DOWN as usize || GetDlgCtrlID(hwnd) == SEARCH) {
-            PostMessageW(GetParent(hwnd), EDIT_KEY, w, hwnd as isize);
-            return 0;
+        WM_NCDESTROY => {
+            set_composing(control, false);
+            clear_pending(control);
+            focus_cancel();
+        }
+        WM_SYSKEYDOWN | WM_KEYUP => clear_pending(control),
+        _ => {}
+    }
+    if matches!(msg, WM_KEYDOWN | WM_CHAR) {
+        let composing = ime_composing(hwnd, control);
+        let scan = ((l as u32 >> 16) & 0x1ff) as u16;
+        let action = CHAR_PAIRS.with(|slot| {
+            let mut pairs = slot.get();
+            let action = edit_action(
+                control,
+                msg,
+                w as u16,
+                scan,
+                key_modifiers(),
+                l & (1 << 30) != 0,
+                composing,
+                &mut pairs,
+            );
+            slot.set(pairs);
+            action
+        });
+        match action {
+            EditAction::Original => {}
+            EditAction::Forward => {
+                if PostMessageW(GetParent(hwnd), EDIT_KEY, w, hwnd as isize) != 0 {
+                    return 0;
+                }
+                clear_pending(control);
+            }
+            EditAction::Swallow => return 0,
         }
     }
     if previous == 0 {
@@ -1009,16 +1153,131 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     )
 }
 
+unsafe fn edit_source(hwnd: HWND, source: HWND) -> Option<EditControl> {
+    // 编辑子窗可能因 DPI 变化重建或焦点转移，只接受当前焦点的本窗对应控件来源。
+    if source.is_null() || GetFocus() != source || GetParent(source) != hwnd {
+        return None;
+    }
+    if source == GetDlgItem(hwnd, SEARCH) {
+        Some(EditControl::Search)
+    } else if source == GetDlgItem(hwnd, DETAIL) {
+        Some(EditControl::Detail)
+    } else {
+        None
+    }
+}
+
+unsafe fn cancels_focus(msg: u32, w: WPARAM, hwnd: HWND) -> bool {
+    match msg {
+        WM_ACTIVATE => (w & 0xffff) as u32 == WA_INACTIVE,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL
+        | WM_KEYDOWN | WM_SYSKEYDOWN | EDIT_KEY | WM_CLOSE | WM_NCDESTROY => true,
+        WM_COMMAND => w as u16 as i32 == SEARCH && (w >> 16) as u32 == EN_CHANGE,
+        WM_SHOWWINDOW => w == 0,
+        WM_SIZE => w == SIZE_MINIMIZED as usize || IsIconic(hwnd) != 0,
+        WM_TIMER => w == HOVER_TIMER,
+        _ => false,
+    }
+}
+
+// 分离 View 状态更新与 pick/show_detail 的 Win32 调用，等借用释放后再刷新并复核窗口。
+struct UiFlush {
+    hwnd: HWND,
+    root: bool,
+}
+
+impl UiFlush {
+    fn new(hwnd: HWND) -> Self {
+        let depth = PICK_UI_DEPTH.with(|slot| {
+            let depth = slot.get();
+            slot.set(depth.wrapping_add(1));
+            depth
+        });
+        Self {
+            hwnd,
+            root: depth == 0,
+        }
+    }
+}
+
+impl Drop for UiFlush {
+    fn drop(&mut self) {
+        PICK_UI_DEPTH.with(|slot| slot.set(slot.get().saturating_sub(1)));
+        if !self.root {
+            return;
+        }
+        let ui = PICK_UI.with(|slot| slot.replace(PickUi::new()));
+        unsafe {
+            if IsWindow(self.hwnd) == 0 {
+                return;
+            }
+            if ui.focus_parent {
+                SetFocus(self.hwnd);
+                if IsWindow(self.hwnd) == 0 {
+                    return;
+                }
+            }
+            if ui.hide_detail {
+                let detail = GetDlgItem(self.hwnd, DETAIL);
+                if !detail.is_null() {
+                    ShowWindow(detail, SW_HIDE);
+                }
+                if IsWindow(self.hwnd) == 0 {
+                    return;
+                }
+            }
+            if ui.show_detail {
+                let detail = GetDlgItem(self.hwnd, DETAIL);
+                if !detail.is_null() {
+                    ShowWindow(detail, SW_SHOW);
+                }
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<View>;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, w, l);
     }
+    // 在借用 View 前处理焦点和可见性通知，保留同步重入期间的取消。
+    match msg {
+        WM_SETFOCUS | WM_KILLFOCUS => focus_changed(hwnd, msg, w),
+        WM_WINDOWPOSCHANGED => {
+            let flags = if l == 0 {
+                0
+            } else {
+                (*(l as *const WINDOWPOS)).flags
+            };
+            let visible = IsWindowVisible(hwnd) != 0;
+            let minimized = IsIconic(hwnd) != 0;
+            focus_state(|state| state.window_position_changed(flags, visible, minimized));
+        }
+        _ if cancels_focus(msg, w, hwnd) => focus_cancel(),
+        _ => {}
+    }
     if msg == WM_NCDESTROY {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         HISTORY.with(|slot| slot.set(null_mut()));
+        reset_edit_state();
         drop(Box::from_raw(ptr));
         return DefWindowProcW(hwnd, msg, w, l);
+    }
+    if msg == FOCUS_FALLBACK {
+        // 仅最新且仍待处理的请求消费一次；用户已切到搜索框、详情或其他子控件时不重置焦点。
+        if let Some(request) = focus_take(w as u64) {
+            let action = late_focus(
+                Some(request),
+                request,
+                activation(hwnd),
+                focus_place(hwnd, GetDlgItem(hwnd, SEARCH), GetDlgItem(hwnd, DETAIL)),
+            );
+            if action == LateFocus::Focus {
+                focus_search(hwnd, request, true);
+            }
+        }
+        return 0;
     }
     if msg == WM_CLOSE {
         let Ok(mut view) = (*ptr).try_borrow_mut() else {
@@ -1031,6 +1290,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         DestroyWindow(hwnd);
         return 0;
     }
+    let _flush = UiFlush::new(hwnd);
     let Ok(mut view) = (*ptr).try_borrow_mut() else {
         return DefWindowProcW(hwnd, msg, w, l);
     };
@@ -1051,6 +1311,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 return HTCAPTION as isize;
             }
             return HTCLIENT as isize;
+        }
+        WM_ACTIVATE | WM_SETFOCUS | WM_KILLFOCUS | WM_LBUTTONDOWN => {
+            // 激活时的焦点落位保留给默认过程处理。
+            drop(view);
+            return DefWindowProcW(hwnd, msg, w, l);
         }
         WM_COMMAND if w as u16 as i32 == SEARCH && (w >> 16) as u32 == EN_CHANGE => {
             view.paste_requests.cancel();
@@ -1087,10 +1352,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_LBUTTONUP => {
             let (x, y) = shell::point(l);
-            if let Some(hit) = view.at(x, y) {
-                view.activate(hit)
-            } else {
+            let Some(hit) = view.at(x, y) else {
                 return 0;
+            };
+            match view.activate(hit) {
+                Ok(ActivateUi::Minimize) => {
+                    drop(view);
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                    let current = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<View>;
+                    if current != ptr || IsWindow(hwnd) == 0 {
+                        return 0;
+                    }
+                    let Ok(mut view) = (*current).try_borrow_mut() else {
+                        return 0;
+                    };
+                    if let Err(error) = view.form.sync(Some(false)) {
+                        view.status = error;
+                    }
+                    drop(view);
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
+                Ok(ActivateUi::None) => Ok(()),
+                Err(error) => Err(error),
             }
         }
         WM_MOUSEWHEEL => {
@@ -1110,32 +1394,81 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 .min(view.rows.len().saturating_sub(7));
             Ok(())
         }
-        EDIT_KEY if w == SAVE_KEY && GetFocus() == l as HWND => view.start_save(),
         EDIT_KEY => {
-            if GetFocus() != l as HWND {
+            let Some(control) = edit_source(hwnd, l as HWND) else {
                 return 0;
-            }
-            if w == VK_ESCAPE as usize
-                && l as HWND == GetDlgItem(hwnd, SEARCH)
-                && !view.search.is_empty()
-            {
-                view.search.clear();
-                view.paste_requests.cancel();
-                view.form.set(SEARCH, "");
-                view.queue_query(0);
-            } else if w == VK_ESCAPE as usize {
-                if l as HWND == GetDlgItem(hwnd, SEARCH) {
-                    view.paste_requests.cancel();
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                } else {
-                    view.list_focus = true;
-                    SetFocus(hwnd);
-                }
+            };
+            if w == SAVE_KEY {
+                view.start_save()
             } else {
-                view.list_focus = true;
-                SetFocus(hwnd);
+                let key = w as u16;
+                match control {
+                    EditControl::Search => match key {
+                        VK_UP | VK_DOWN => {
+                            view.list_focus = true;
+                            drop(view);
+                            SetFocus(hwnd);
+                            if IsWindow(hwnd) == 0 {
+                                return 0;
+                            }
+                            let current =
+                                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<View>;
+                            if current.is_null() {
+                                return 0;
+                            }
+                            let Ok(mut view) = (*current).try_borrow_mut() else {
+                                return 0;
+                            };
+                            if let Err(error) = view.move_pick(key == VK_DOWN) {
+                                view.status = error;
+                            }
+                            InvalidateRect(hwnd, null(), 0);
+                            return 0;
+                        }
+                        VK_RETURN => {
+                            if search_enter_allowed(
+                                view.query_at.is_some(),
+                                view.query.is_some(),
+                                view.rows.len(),
+                                view.request,
+                                view.published_request,
+                            ) {
+                                view.start_copy(true)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        VK_ESCAPE => {
+                            if !view.search.is_empty() {
+                                view.search.clear();
+                                view.paste_requests.cancel();
+                                view.form.set(SEARCH, "");
+                                view.queue_query(0);
+                            } else {
+                                view.paste_requests.cancel();
+                                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                            }
+                            Ok(())
+                        }
+                        VK_TAB => {
+                            view.list_focus = true;
+                            drop(view);
+                            SetFocus(hwnd);
+                            return 0;
+                        }
+                        _ => return 0,
+                    },
+                    EditControl::Detail => match key {
+                        VK_ESCAPE | VK_TAB => {
+                            view.list_focus = true;
+                            drop(view);
+                            SetFocus(hwnd);
+                            return 0;
+                        }
+                        _ => return 0,
+                    },
+                }
             }
-            Ok(())
         }
         WM_KEYDOWN if save_key(w) && l & (1 << 30) == 0 => view.start_save(),
         WM_KEYDOWN => {
@@ -1155,24 +1488,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     GetDlgItem(hwnd, SEARCH)
                 };
                 view.list_focus = false;
+                drop(view);
                 SetFocus(target);
                 return 0;
             }
-            if !view.list_focus
-                || GetFocus() != hwnd
-                || [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
-                    .into_iter()
-                    .any(|vk| GetKeyState(vk as i32) < 0)
-            {
+            if !view.list_focus || GetFocus() != hwnd || key_modifiers().any() {
                 return 0;
             }
-            let idx = view.selected_index().unwrap_or(0);
             match w as u16 {
-                VK_UP => view.keyboard_pick(idx.saturating_sub(1)),
-                VK_DOWN => {
-                    let i = (idx + 1).min(view.rows.len().saturating_sub(1));
-                    view.keyboard_pick(i)
-                }
+                VK_UP => view.move_pick(false),
+                VK_DOWN => view.move_pick(true),
                 VK_RETURN if l & (1 << 30) == 0 => view.start_copy(true),
                 0x31..=0x39 if w - 0x31 < view.rows.len() && l & (1 << 30) == 0 => view
                     .pick(w - 0x31, false)
@@ -1201,14 +1526,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
+            let idx = view.selected_index().unwrap_or(0);
+            drop(view);
+            ShowWindow(GetDlgItem(hwnd, DETAIL), SW_HIDE);
             if focused > 0 {
                 SetFocus(GetDlgItem(hwnd, focused));
             }
-            let idx = view.selected_index().unwrap_or(0);
-            view.pick(idx, true).and_then(|_| view.form.sync(None))
+            let current = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<View>;
+            if current != ptr || IsWindow(hwnd) == 0 {
+                return 0;
+            }
+            let Ok(mut view) = (*current).try_borrow_mut() else {
+                return 0;
+            };
+            if let Err(error) = view.pick(idx, true).and_then(|_| view.form.sync(None)) {
+                view.status = error;
+            }
+            drop(view);
+            InvalidateRect(hwnd, null(), 0);
+            return 0;
         }
         WM_WINDOWPOSCHANGED | WM_SHOWWINDOW | WM_SIZE => {
-            if let Err(error) = view.form.sync((msg == WM_SHOWWINDOW).then_some(w != 0)) {
+            let synced = view.form.sync((msg == WM_SHOWWINDOW).then_some(w != 0));
+            drop(view);
+            if let Err(error) = synced {
                 eprintln!("{error}");
             }
             return DefWindowProcW(hwnd, msg, w, l);
@@ -1295,6 +1636,176 @@ pub(crate) unsafe fn busy() -> bool {
     })
 }
 
+thread_local! {
+    static FOCUS: std::cell::Cell<FocusRequests> = const { std::cell::Cell::new(FocusRequests::new()) };
+}
+
+fn focus_state<R>(update: impl FnOnce(&mut FocusRequests) -> R) -> R {
+    FOCUS.with(|slot| {
+        let mut state = slot.get();
+        let result = update(&mut state);
+        slot.set(state);
+        result
+    })
+}
+
+fn focus_begin() -> u64 {
+    focus_state(|state| state.begin())
+}
+
+fn focus_cancel() {
+    focus_state(|state| state.cancel());
+}
+
+fn focus_current(generation: u64) -> bool {
+    FOCUS.with(|slot| slot.get().is_current(generation))
+}
+
+fn focus_schedule(generation: u64) -> bool {
+    focus_state(|state| state.schedule(generation))
+}
+
+fn focus_delivery_failed(generation: u64) {
+    focus_state(|state| state.delivery_failed(generation));
+}
+
+fn focus_take(generation: u64) -> Option<u64> {
+    focus_state(|state| state.take(generation))
+}
+
+fn focus_changed(hwnd: HWND, msg: u32, other: WPARAM) {
+    let (from, to) = if msg == WM_SETFOCUS {
+        (other, hwnd as usize)
+    } else {
+        (hwnd as usize, other)
+    };
+    focus_state(|state| state.focus_changed(from, to));
+}
+
+// 两条焦点通知的方向一致，只放行当前同步调用预期的源和目标。
+unsafe fn with_expected_focus(request: u64, target: HWND, call: impl FnOnce()) {
+    let transition = (GetFocus() as usize, target as usize);
+    if focus_state(|state| state.expect_focus(request, Some(transition))) {
+        call();
+        focus_state(|state| state.expect_focus(request, None));
+    }
+}
+
+unsafe fn focus_can_continue(hwnd: HWND, request: u64) -> bool {
+    if !focus_current(request) {
+        return false;
+    }
+    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        focus_cancel();
+        return false;
+    }
+    true
+}
+
+unsafe fn activation(hwnd: HWND) -> Activation {
+    Activation {
+        visible: IsWindowVisible(hwnd) != 0,
+        minimized: IsIconic(hwnd) != 0,
+        enabled: IsWindowEnabled(hwnd) != 0,
+        foreground: GetForegroundWindow() == hwnd,
+    }
+}
+
+unsafe fn focus_place(hwnd: HWND, search: HWND, detail: HWND) -> FocusPlace {
+    let focus = GetFocus();
+    if focus.is_null() {
+        FocusPlace::None
+    } else if focus == hwnd {
+        FocusPlace::Parent
+    } else if focus == search {
+        FocusPlace::Search
+    } else if focus == detail {
+        FocusPlace::Detail
+    } else {
+        FocusPlace::Other
+    }
+}
+
+// 聚焦前核验激活条件；借用 View 只用于清列表焦点，SetFocus 重入前必须释放。
+unsafe fn focus_search(hwnd: HWND, request: u64, select_all: bool) -> bool {
+    if !focus_can_continue(hwnd, request) || !activation(hwnd).ready() {
+        return false;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<View>;
+    if ptr.is_null() {
+        return false;
+    }
+    let search = GetDlgItem(hwnd, SEARCH);
+    if search.is_null() {
+        return false;
+    }
+    {
+        let Ok(mut view) = (*ptr).try_borrow_mut() else {
+            return false;
+        };
+        view.list_focus = false;
+    }
+    with_expected_focus(request, search, || {
+        SetFocus(search);
+    });
+    if !focus_can_continue(hwnd, request)
+        || GetDlgItem(hwnd, SEARCH) != search
+        || GetFocus() != search
+    {
+        return false;
+    }
+    if select_all && !ime_composing(search, EditControl::Search) && GetWindowTextLengthW(search) > 0
+    {
+        if !focus_can_continue(hwnd, request)
+            || !activation(hwnd).ready()
+            || GetDlgItem(hwnd, SEARCH) != search
+            || GetFocus() != search
+        {
+            return false;
+        }
+        SendMessageW(search, EM_SETSEL, 0, -1);
+    }
+    true
+}
+
+// 一次性兜底：代际在同步调用前分配，返回后校验未被取消或替换，再按激活和焦点状态补投。
+unsafe fn focus_after_show(hwnd: HWND, request: u64, select_all: bool) {
+    if !focus_current(request) {
+        return;
+    }
+    if focus_search(hwnd, request, select_all) {
+        return;
+    }
+    if !focus_current(request) {
+        return;
+    }
+    let place = focus_place(hwnd, GetDlgItem(hwnd, SEARCH), GetDlgItem(hwnd, DETAIL));
+    if !should_post_focus(activation(hwnd), place) {
+        return;
+    }
+    if !focus_schedule(request) {
+        return;
+    }
+    if PostMessageW(hwnd, FOCUS_FALLBACK, request as usize, 0) == 0 {
+        focus_delivery_failed(request);
+    }
+}
+
+unsafe fn show_and_focus(hwnd: HWND, request: u64, command: i32, select_all: bool) {
+    with_expected_focus(request, hwnd, || {
+        ShowWindow(hwnd, command);
+    });
+    if !focus_can_continue(hwnd, request) {
+        return;
+    }
+    with_expected_focus(request, hwnd, || {
+        SetForegroundWindow(hwnd);
+    });
+    if focus_can_continue(hwnd, request) {
+        focus_after_show(hwnd, request, select_all);
+    }
+}
+
 pub unsafe fn show(
     owner: HWND,
     anchor: HWND,
@@ -1302,6 +1813,7 @@ pub unsafe fn show(
     settings: impl Fn() + 'static,
     paste: impl Fn(u32, &mut Form) -> Result<()> + 'static,
 ) -> Result<()> {
+    let request = focus_begin();
     let current = HISTORY.with(|slot| slot.get());
     if !current.is_null() {
         let ptr = GetWindowLongPtrW(current, GWLP_USERDATA) as *mut RefCell<View>;
@@ -1311,8 +1823,7 @@ pub unsafe fn show(
         view.paste_requests.cancel();
         view.paste = Rc::new(paste);
         drop(view);
-        ShowWindow(current, SW_RESTORE);
-        SetForegroundWindow(current);
+        show_and_focus(current, request, SW_RESTORE, true);
         return Ok(());
     }
     let class = wide("KeyMintClipboardHistory");
@@ -1373,7 +1884,7 @@ pub unsafe fn show(
         filter: 0,
         starred: false,
         hover: None,
-        list_focus: true,
+        list_focus: false,
         preview_hover: Hover::default(),
         offset: 0,
         wheel: 0,
@@ -1382,6 +1893,7 @@ pub unsafe fn show(
         rows: Vec::new(),
         version: 0,
         request: 0,
+        published_request: 0,
         query_at: None,
         query: None,
         detail: None,
@@ -1402,6 +1914,7 @@ pub unsafe fn show(
         DestroyWindow(hwnd);
         return Err(error);
     }
+    ShowWindow(GetDlgItem(hwnd, DETAIL), SW_HIDE);
     form::round(hwnd, view.form.dpi);
     SetWindowLongPtrW(
         hwnd,
@@ -1413,8 +1926,6 @@ pub unsafe fn show(
         DestroyWindow(hwnd);
         return Err("无法启动剪贴板窗口计时器。".into());
     }
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
-    SetFocus(hwnd);
+    show_and_focus(hwnd, request, SW_SHOW, false);
     Ok(())
 }
