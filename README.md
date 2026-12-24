@@ -1,8 +1,14 @@
-# 灵键（KeyMint）v1.2.2
+# 灵键（KeyMint）v1.3.0
 
 面向 **Windows 10（1809 & 22H2）** 与 **Windows 11（x64）** 的单文件桌面效率工具，基于 **纯 Rust + Win32** 编写，零外置 DLL 依赖（无需安装 VC++ / MinGW 运行库，静态链接并按需动态探测系统组件）。
 
 双击启动后程序常驻任务栏通知区域，重复运行 EXE 会自动唤起已运行的实例。配置保存在 `%APPDATA%\KeyMint\config.ini`（v5，旧版 v1–v4 自动迁移并在同目录保留 config.v4.bak）。
+
+## v1.3.0 更新
+
+- 新增纯视频快速剪辑（V4），支持时间轴编辑与 MP4 / MOV 导出。
+- 剪贴板历史默认聚焦搜索框，并新增按进程配置粘贴规则的编辑入口。
+- 优化截图放大镜悬停重绘，仅局部刷新放大镜区域以提升响应流畅度。
 
 ## v1.2.2 稳定性修复
 
@@ -97,6 +103,6 @@ RUSTFLAGS="-D warnings" cargo test --target x86_64-pc-windows-gnu --no-run
 RUSTFLAGS="-D warnings" cargo build --locked --release --target x86_64-pc-windows-gnu --features bundled-ocr
 ```
 
-编译产物位于 `target/x86_64-pc-windows-gnu/release/LumaSnap.exe`（发布版本重命名为 `KeyMint-1.2.2.exe`）。
+编译产物位于 `target/x86_64-pc-windows-gnu/release/LumaSnap.exe`（发布版本重命名为 `KeyMint-1.3.0.exe`）。
 
 > 若直接在 Windows 本机使用 MSVC 工具链构建，安装 VS Build Tools（C++ 桌面开发 + Windows SDK）与 `x86_64-pc-windows-msvc` 目标后，同样准备 `LUMASNAP_OCR_BUNDLE` 并执行 `cargo build --locked --release --target x86_64-pc-windows-msvc --features bundled-ocr` 即可。
