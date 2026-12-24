@@ -17,34 +17,13 @@ impl Overlay {
     pub fn lens_visible(&self) -> bool {
         self.picking || self.selection.is_none() || self.start.is_some()
     }
-    pub unsafe fn lens(&self, dc: HDC) {
+    pub unsafe fn lens(&self, dc: HDC, card: Area) {
         let (px, py) = self.pointer;
-        let m = self.pointer_monitor;
-        let cell = self.u(12).max(1);
+        let cell = self.lens_layout.cell;
+        let pad = self.lens_layout.pad;
         let side = cell * 11;
-        let pad = self.u(5);
-        let width = side + pad * 2;
-        let height = width + self.u(48);
-        let offset = self.u(22);
-        let place = |p: i32, lo: i32, len: i32, sz: i32| {
-            let pos = if p + offset + sz <= lo + len {
-                p + offset
-            } else {
-                p - offset - sz
-            };
-            pos.clamp(lo, (lo + len - sz).max(lo))
-        };
-        let x = place(px, m.x, m.w, width);
-        let y = place(py, m.y, m.h, height);
-        self.frame.card(
-            Area {
-                x,
-                y,
-                w: width,
-                h: height,
-            },
-            self.u(12),
-        );
+        let Area { x, y, w: width, .. } = card;
+        self.frame.card(card, self.u(12));
         let gx = x + pad;
         let gy = y + pad;
         // Keep the sampled pixel in the middle even when the source intersects a desktop edge.

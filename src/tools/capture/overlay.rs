@@ -1,4 +1,5 @@
 use super::{
+    lens::{footprint, LensCache, LensLayout},
     save_name::{default_filename, CaptureKind},
     shortcuts::{self, Shortcut},
     *,
@@ -201,6 +202,9 @@ pub(super) struct Overlay {
     pub(super) adjustment: Option<(Area, (i32, i32), Option<Handle>)>,
     pub(super) shade: Surface,
     pub(super) frame: Surface,
+    pub(super) lens_layout: LensLayout,
+    lens_backing: Surface,
+    lens_cache: LensCache,
     pub(super) font: HFONT,
     pub(super) monitor: Area,
     pub(super) scale: f64,
@@ -240,15 +244,30 @@ impl Overlay {
         }
         RestoreDC(dc, saved);
     }
-    pub(super) unsafe fn paint(&self, hwnd: HWND) {
-        let mut ps: PAINTSTRUCT = zeroed();
-        let target = BeginPaint(hwnd, &mut ps);
+    unsafe fn invalidate_all(&mut self, hwnd: HWND) {
+        self.lens_cache.painted = None;
+        InvalidateRect(hwnd, null(), 0);
+    }
+
+    unsafe fn update_hover(&mut self, hwnd: HWND, next: Option<Area>) {
+        let changed = self.hover != next || self.monitor != self.pointer_monitor;
+        self.hover = next;
+        self.monitor = self.pointer_monitor;
+        let card = self.lens_layout.card(self.pointer, self.pointer_monitor);
+        let bounds = footprint(card, self.frame.w, self.frame.h);
+        if let Some(regions) = self.lens_cache.damage(bounds, changed) {
+            for a in regions {
+                let rect = RECT { left: a.x, top: a.y, right: a.x + a.w, bottom: a.y + a.h };
+                InvalidateRect(hwnd, &rect, 0);
+            }
+        } else {
+            self.invalidate_all(hwnd);
+        }
+    }
+
+    unsafe fn paint_background(&self) {
         let dc = self.frame.dc;
-        let w = self.frame.w;
-        let h = self.frame.h;
-        BitBlt(dc, 0, 0, w, h, self.shade.dc, 0, 0, SRCCOPY);
-        let of = SelectObject(dc, self.font);
-        SetBkMode(dc, TRANSPARENT as _);
+        BitBlt(dc, 0, 0, self.frame.w, self.frame.h, self.shade.dc, 0, 0, SRCCOPY);
         if let Some(a) = self.selection.or(self.hover) {
             self.compose(a);
             selection::draw(self, a);
@@ -276,8 +295,32 @@ impl Overlay {
             self.frame.card(bar, self.u(21));
             label(dc, bar, "单击选中窗口   ·   拖动框选   ·   Esc 取消", INK);
         }
+    }
+
+    unsafe fn paint(&mut self, hwnd: HWND) {
+        let mut ps: PAINTSTRUCT = zeroed();
+        let target = BeginPaint(hwnd, &mut ps);
+        let dc = self.frame.dc;
+        let of = SelectObject(dc, self.font);
+        SetBkMode(dc, TRANSPARENT as _);
+
+        // 仅在未框选的静态悬停阶段复用底图。先还原旧位置再保存新位置，
+        // 即便两个放大镜区域重叠，也不会把旧阴影带进下一帧。
+        let restored = self.lens_cache.painted.take().is_some_and(|a| {
+            BitBlt(dc, a.x, a.y, a.w, a.h, self.lens_backing.dc, 0, 0, SRCCOPY) != 0
+        });
+        if !restored {
+            self.paint_background();
+        }
         if self.lens_visible() {
-            self.lens(dc);
+            let card = self.lens_layout.card(self.pointer, self.pointer_monitor);
+            if self.selection.is_none() && self.start.is_none() {
+                let a = footprint(card, self.frame.w, self.frame.h);
+                if BitBlt(self.lens_backing.dc, 0, 0, a.w, a.h, dc, a.x, a.y, SRCCOPY) != 0 {
+                    self.lens_cache.painted = Some(a);
+                }
+            }
+            self.lens(dc, card);
         }
         if let Some(editor) = &self.editor {
             editor.draw_guide(dc);
@@ -410,6 +453,15 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
         return Err("无法显示截图窗口。".into());
     }
     let scale = GetDpiForWindow(hwnd).max(96) as f64 / 96.0;
+    let lens_layout = LensLayout::new(scale);
+    let (lw, lh) = lens_layout.buffer_size();
+    let lens_backing = match Surface::new(lw, lh) {
+        Ok(surface) => surface,
+        Err(error) => {
+            DestroyWindow(hwnd);
+            return Err(error);
+        }
+    };
     let font = CreateFontW(
         -(15.0 * scale).round() as i32,
         0,
@@ -451,6 +503,9 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
         adjustment: None,
         shade,
         frame,
+        lens_layout,
+        lens_backing,
+        lens_cache: LensCache::default(),
         font,
         monitor: monitor_at(cursor, x, y, w, h),
         scale,
@@ -533,7 +588,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                 }
                 drop(editor);
                 SetFocus(hwnd);
-                InvalidateRect(hwnd, null(), 0);
+                ui.invalidate_all(hwnd);
                 committed_click = outside;
                 if cancel || submit || msg.message == WM_RBUTTONDOWN {
                     continue;
@@ -668,7 +723,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                     ui.dragging = false;
                     ui.hover = window_at(p);
                     SetCapture(hwnd);
-                    ui.monitor = monitor_at(msg.pt, x, y, w, h);
+                    ui.monitor = ui.pointer_monitor;
                 }
             }
             WM_MOUSEMOVE | WM_LBUTTONUP => {
@@ -719,7 +774,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                         ui.selection = window_at(anchor);
                         ui.hover = None;
                     }
-                    ui.monitor = monitor_at(msg.pt, x, y, w, h);
+                    ui.monitor = ui.pointer_monitor;
                     if msg.message == WM_LBUTTONUP {
                         ui.dragging = false;
                         ui.start = None;
@@ -733,21 +788,12 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                     } else {
                         cross
                     });
-                    if ui.lens_visible()
-                        || ui
-                            .selection
-                            .is_some_and(|a| ui.hit(a, previous_pointer) != button)
-                    {
-                        InvalidateRect(hwnd, null(), 0);
-                    }
                     if ui.selection.is_none() {
-                        let next = window_at(p);
-                        let m = monitor_at(msg.pt, x, y, w, h);
-                        if next != ui.hover || m != ui.monitor {
-                            ui.hover = next;
-                            ui.monitor = m;
-                            InvalidateRect(hwnd, null(), 0);
-                        }
+                        ui.update_hover(hwnd, window_at(p));
+                    } else if ui.lens_visible()
+                        || ui.selection.is_some_and(|a| ui.hit(a, previous_pointer) != button)
+                    {
+                        ui.invalidate_all(hwnd);
                     }
                     continue;
                 }
@@ -844,7 +890,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                 }
             }
         }
-        InvalidateRect(hwnd, null(), 0);
+        ui.invalidate_all(hwnd);
     }
     drop(ui.editor.take());
     drop(ime);

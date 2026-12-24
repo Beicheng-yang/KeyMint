@@ -29,6 +29,9 @@ mod scroll_stitch_test;
 #[path = "settings/rules.rs"]
 mod rules_test;
 #[cfg(all(test, not(windows)))]
+#[path = "tools/capture/lens.rs"]
+mod capture_lens;
+#[cfg(all(test, not(windows)))]
 #[path = "tools/capture/shortcuts.rs"]
 mod capture_shortcuts;
 #[cfg(all(test, not(windows)))]

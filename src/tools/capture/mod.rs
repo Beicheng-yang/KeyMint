@@ -1,3 +1,4 @@
+mod lens;
 mod marks;
 mod overlay;
 mod picker;
