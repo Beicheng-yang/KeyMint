@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.jpg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.jpg">
+    <img src="docs/assets/hero-light.jpg" alt="KeyMint — 灵键 Windows 极简效率工具" width="100%">
+  </picture>
+</p>
+
 # 灵键（KeyMint）
 
 面向 **Windows 10（1809 & 22H2）** 与 **Windows 11（x64）** 的轻量单文件桌面效率工具集，基于 **纯 Rust + Win32** 编写，零外置 DLL 依赖，开箱即用。
