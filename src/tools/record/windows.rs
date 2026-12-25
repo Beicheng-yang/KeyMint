@@ -1,7 +1,14 @@
 //! 录屏模块全部 Win32 原生浮窗：准备态选区与紧凑胶囊条、音频二级气泡、倒计时、1809 画外红框、迷你控制条与完成提示卡。
 //! 作者：yangyang
 
-use super::session::{outer_frame_bands, place_outside_selection, Rect};
+use super::{
+    prepare_damage::{
+        clip, contains_area, expand, handle_rects, hovered_handle, intersect, intersects,
+        resolve_prepare_cursor, window_shadow_bounds, PaintedSnapshot, PrepareCursor,
+        HANDLE_POINTS,
+    },
+    session::{outer_frame_bands, place_outside_selection, Rect},
+};
 use crate::{
     app::{system, tray},
     core::{
@@ -16,8 +23,8 @@ use crate::{
     tools::capture::{monitor_at, snapshot, Handle},
     ui::{
         controls::{
-            blend_alpha, colorref, coverage, font, icon, px, shadow, shape, text, toggle, HINT,
-            INK, SECONDARY, TEAL, TEAL_HOVER, TEAL_PRESSED, WHITE, WINDOW_SHADOW,
+            blend_alpha, colorref, coverage, font, icon, px, shadow, shadow_in, shape, text,
+            toggle, HINT, INK, SECONDARY, TEAL, TEAL_HOVER, TEAL_PRESSED, WHITE, WINDOW_SHADOW,
         },
         shell,
         theme::{inset, rgb},
@@ -125,6 +132,67 @@ enum PrepBtn {
     PopoverBg,
 }
 
+struct CursorSet {
+    cross: HCURSOR,
+    hand: HCURSOR,
+    size_all: HCURSOR,
+    size_ns: HCURSOR,
+    size_we: HCURSOR,
+    size_nwse: HCURSOR,
+    size_nesw: HCURSOR,
+}
+
+impl CursorSet {
+    unsafe fn load() -> Result<Self> {
+        let load = |id: *const u16| -> Result<HCURSOR> {
+            let cursor = LoadCursorW(null_mut(), id);
+            if cursor.is_null() {
+                return Err(format!("无法加载光标资源：{}", std::io::Error::last_os_error()));
+            }
+            Ok(cursor)
+        };
+        Ok(Self {
+            cross: load(IDC_CROSS)?,
+            hand: load(IDC_HAND)?,
+            size_all: load(IDC_SIZEALL)?,
+            size_ns: load(IDC_SIZENS)?,
+            size_we: load(IDC_SIZEWE)?,
+            size_nwse: load(IDC_SIZENWSE)?,
+            size_nesw: load(IDC_SIZENESW)?,
+        })
+    }
+
+    fn get(&self, kind: PrepareCursor) -> HCURSOR {
+        match kind {
+            PrepareCursor::Cross => self.cross,
+            PrepareCursor::Hand => self.hand,
+            PrepareCursor::SizeAll => self.size_all,
+            PrepareCursor::SizeNs => self.size_ns,
+            PrepareCursor::SizeWe => self.size_we,
+            PrepareCursor::SizeNwse => self.size_nwse,
+            PrepareCursor::SizeNesw => self.size_nesw,
+        }
+    }
+}
+
+fn cursor_from_id(id: *const u16) -> PrepareCursor {
+    if id == IDC_SIZENS {
+        PrepareCursor::SizeNs
+    } else if id == IDC_SIZEWE {
+        PrepareCursor::SizeWe
+    } else if id == IDC_SIZENWSE {
+        PrepareCursor::SizeNwse
+    } else if id == IDC_SIZENESW {
+        PrepareCursor::SizeNesw
+    } else if id == IDC_SIZEALL {
+        PrepareCursor::SizeAll
+    } else if id == IDC_HAND {
+        PrepareCursor::Hand
+    } else {
+        PrepareCursor::Cross
+    }
+}
+
 struct PrepareState {
     tray: HWND,
     vx: i32,
@@ -136,7 +204,9 @@ struct PrepareState {
     frame: Surface,
     font_ui: HFONT,
     font_bold: HFONT,
+    cursors: CursorSet,
     windows: Vec<Area>,
+    monitors: Vec<Rect>,
     monitor: Area,
     scale: f64,
     dpi: u32,
@@ -161,7 +231,9 @@ struct PrepareState {
     bar_pos: Option<(i32, i32)>,
     bar_drag: Option<((i32, i32), (i32, i32))>,
     hover_btn: Option<PrepBtn>,
+    hover_handle: Option<usize>,
     down_btn: Option<PrepBtn>,
+    painted: Option<PaintedSnapshot>,
 }
 
 impl Drop for PrepareState {
@@ -185,6 +257,52 @@ struct CapsuleLayout {
 impl PrepareState {
     fn u(&self, n: i32) -> i32 {
         (f64::from(n) * self.scale).round() as i32
+    }
+
+    unsafe fn monitor_for(&self, raw_pt: POINT, raw_p: (i32, i32), clamped: (i32, i32)) -> Area {
+        // 指针仍落在当前显示器内时直接复用缓存，避免 1000Hz+ 移动每帧查询显示器。
+        if raw_p == clamped && self.pointer_monitor.contains(clamped) {
+            self.pointer_monitor
+        } else {
+            monitor_at(raw_pt, self.vx, self.vy, self.vw, self.vh)
+        }
+    }
+
+    fn cursor_at(&self, pointer: (i32, i32)) -> PrepareCursor {
+        if self.bar_drag.is_some() || self.adjustment.is_some() || self.start.is_some() {
+            return resolve_prepare_cursor(
+                self.bar_drag.is_some(),
+                self.adjustment.is_some(),
+                self.adjustment
+                    .and_then(|(_, _, h)| h.map(|h| cursor_from_id(h.cursor()))),
+                self.start.is_some(),
+                false,
+                false,
+                None,
+            );
+        }
+        let btn = self
+            .selection
+            .filter(|_| !self.dragging)
+            .and_then(|a| self.hit(a, pointer));
+        let hover_resize = self
+            .selection
+            .filter(|_| !self.dragging && btn.is_none())
+            .and_then(|a| Handle::hit(a, pointer, self.scale))
+            .map(|h| cursor_from_id(h.cursor()));
+        resolve_prepare_cursor(
+            false,
+            false,
+            None,
+            false,
+            btn == Some(PrepBtn::Grip),
+            btn.is_some(),
+            hover_resize,
+        )
+    }
+
+    unsafe fn apply_cursor(&self, kind: PrepareCursor) {
+        SetCursor(self.cursors.get(kind));
     }
 
     fn effective_audio(&self) -> RecordAudio {
@@ -381,89 +499,343 @@ impl PrepareState {
         None
     }
 
-    unsafe fn paint(&self, hwnd: HWND) {
+    fn size_badge_rect(&self, a: Area) -> Area {
+        let m = self.monitor;
+        let bw = self.u(156);
+        let bh = self.u(24);
+        let bx = a.x.clamp(m.x, (m.x + m.w - bw).max(m.x));
+        let by = if a.y - self.u(30) >= m.y {
+            a.y - self.u(30)
+        } else {
+            (a.y + self.u(6)).clamp(m.y, (m.y + m.h - bh).max(m.y))
+        };
+        Area {
+            x: bx,
+            y: by,
+            w: bw,
+            h: bh,
+        }
+    }
+
+    fn show_fullscreen_hint(&self, a: Area) -> bool {
+        let abs = Rect {
+            x: a.x + self.vx,
+            y: a.y + self.vy,
+            w: a.w,
+            h: a.h,
+        };
+        place_outside_selection(abs, (self.u(244), self.u(40)), &self.monitors, 6).is_none()
+    }
+
+    fn fullscreen_hint_rect(&self) -> Area {
+        let m = self.monitor;
+        let hw = self.u(390);
+        let hh = self.u(28);
+        Area {
+            x: m.x + (m.w - hw) / 2,
+            y: m.y + self.u(14),
+            w: hw,
+            h: hh,
+        }
+    }
+
+    fn idle_bar_rect(&self) -> Area {
+        let m = self.monitor;
+        Area {
+            x: m.x + (m.w - self.u(360)) / 2,
+            y: m.y + self.u(30),
+            w: self.u(360),
+            h: self.u(42),
+        }
+    }
+
+    fn popover_bounds(&self, pop: Area) -> Area {
+        let shadow_box = window_shadow_bounds(pop, self.dpi);
+        let arrow_pad = self.u(6) + 2;
+        let arrow_box = expand(pop, arrow_pad);
+        let x = shadow_box.x.min(arrow_box.x);
+        let y = shadow_box.y.min(arrow_box.y);
+        let right = (shadow_box.x + shadow_box.w).max(arrow_box.x + arrow_box.w);
+        let bottom = (shadow_box.y + shadow_box.h).max(arrow_box.y + arrow_box.h);
+        Area {
+            x,
+            y,
+            w: right - x,
+            h: bottom - y,
+        }
+    }
+
+    fn tooltip_for(&self, lay: &CapsuleLayout) -> Option<(Area, String)> {
+        let btn = self.hover_btn?;
+        let (_, br) = lay.items.iter().find(|(b, _)| *b == btn)?;
+        let tip = self.tooltip(btn)?;
+        Some((self.tooltip_rect(lay.bar, *br, &tip, lay.popover.is_some()), tip))
+    }
+
+    fn tooltip_rect(&self, bar: Area, btn_rect: Area, tip: &str, pop_below: bool) -> Area {
+        let m = self.monitor;
+        let tw = self.u((tip.chars().count() as i32 * 12 + 20).clamp(64, 240));
+        let th = self.u(26);
+        let tx = (btn_rect.x + (btn_rect.w - tw) / 2).clamp(m.x, (m.x + m.w - tw).max(m.x));
+        let gap = self.u(8);
+        let ty = if bar.y - gap - th >= m.y && (pop_below || bar.y + bar.h + gap + th > m.y + m.h) {
+            bar.y - gap - th
+        } else {
+            (bar.y + bar.h + gap).clamp(m.y, (m.y + m.h - th).max(m.y))
+        };
+        Area {
+            x: tx,
+            y: ty,
+            w: tw,
+            h: th,
+        }
+    }
+
+    fn snapshot(&self) -> PaintedSnapshot {
+        let active = self.selection.or(self.hover);
+        let show_handles =
+            self.selection.is_some() && (!self.dragging || self.adjustment.is_some());
+        let handles = active
+            .filter(|_| show_handles)
+            .map_or([Area::default(); 8], |a| handle_rects(a, self.scale));
+        let badge = active.map(|a| window_shadow_bounds(self.size_badge_rect(a), self.dpi));
+        let (capsule, popover, tooltip, hover_btn_rect, fullscreen_hint) =
+            if !self.dragging && self.selection.is_some() {
+                let a = self.selection.unwrap();
+                let lay = self.capsule(a);
+                let hover_btn_rect = self.hover_btn.and_then(|btn| {
+                    lay.items
+                        .iter()
+                        .chain(lay.pop_items.iter())
+                        .find(|(b, _)| *b == btn)
+                        .map(|(_, r)| *r)
+                });
+                let popover = lay.popover.map(|(p, _, _)| self.popover_bounds(p));
+                let tooltip = self.tooltip_for(&lay).map(|(r, _)| expand(r, 1));
+                let hint = self
+                    .show_fullscreen_hint(a)
+                    .then(|| window_shadow_bounds(self.fullscreen_hint_rect(), self.dpi));
+                (
+                    Some(window_shadow_bounds(lay.bar, self.dpi)),
+                    popover,
+                    tooltip,
+                    hover_btn_rect,
+                    hint,
+                )
+            } else {
+                (None, None, None, None, None)
+            };
+        let idle_bar = (active.is_none() && self.start.is_none())
+            .then(|| window_shadow_bounds(self.idle_bar_rect(), self.dpi));
+        PaintedSnapshot {
+            active,
+            show_handles,
+            handles,
+            hover_btn_rect,
+            hover_handle: self.hover_handle.filter(|_| show_handles),
+            badge,
+            capsule,
+            popover,
+            tooltip,
+            fullscreen_hint,
+            idle_bar,
+        }
+    }
+
+    unsafe fn invalidate_rects(&self, hwnd: HWND, rects: &[Area]) {
+        for &r in rects {
+            if let Some(a) = clip(r, self.vw, self.vh) {
+                let rc = RECT {
+                    left: a.x,
+                    top: a.y,
+                    right: a.x + a.w,
+                    bottom: a.y + a.h,
+                };
+                InvalidateRect(hwnd, &rc, 0);
+            }
+        }
+    }
+
+    unsafe fn invalidate_all(&mut self, hwnd: HWND) {
+        self.painted = None;
+        InvalidateRect(hwnd, null(), 0);
+    }
+
+    unsafe fn invalidate_scene_diff(&mut self, hwnd: HWND) {
+        let Some(prev) = self.painted.as_ref() else {
+            self.invalidate_all(hwnd);
+            return;
+        };
+        let next = self.snapshot();
+        let rects = prev.scene_damage(&next);
+        self.invalidate_rects(hwnd, &rects);
+    }
+
+    unsafe fn invalidate_capsule_diff(&mut self, hwnd: HWND) {
+        let Some(prev) = self.painted.as_ref() else {
+            self.invalidate_all(hwnd);
+            return;
+        };
+        let next = self.snapshot();
+        let rects = prev.capsule_damage(&next);
+        self.invalidate_rects(hwnd, &rects);
+    }
+
+    unsafe fn invalidate_hover_diff(&mut self, hwnd: HWND) {
+        let Some(prev) = self.painted.as_ref() else {
+            self.invalidate_all(hwnd);
+            return;
+        };
+        let (next_btn_rect, next_tooltip) = if !self.dragging && self.selection.is_some() {
+            let lay = self.capsule(self.selection.unwrap());
+            let btn_rect = self.hover_btn.and_then(|btn| {
+                lay.items
+                    .iter()
+                    .chain(lay.pop_items.iter())
+                    .find(|(b, _)| *b == btn)
+                    .map(|(_, r)| *r)
+            });
+            let tip = self.tooltip_for(&lay).map(|(r, _)| expand(r, 1));
+            (btn_rect, tip)
+        } else {
+            (None, None)
+        };
+        let show_handles =
+            self.selection.is_some() && (!self.dragging || self.adjustment.is_some());
+        let active_handles = self
+            .selection
+            .filter(|_| show_handles)
+            .map_or([Area::default(); 8], |a| handle_rects(a, self.scale));
+        let rects = prev.hover_damage(
+            next_btn_rect,
+            next_tooltip,
+            self.hover_handle.filter(|_| show_handles),
+            &active_handles,
+        );
+        self.invalidate_rects(hwnd, &rects);
+    }
+
+    unsafe fn draw_card_shadow(&self, r: Area, radius: i32, dirty: Area) {
+        // 卡片本体不透明，脏矩形完全落在内部圆角安全区时无需重算高斯模糊阴影。
+        if !contains_area(inset(r, radius), dirty) {
+            shadow_in(&self.frame, r, radius, self.dpi, &WINDOW_SHADOW, Some(dirty));
+        }
+    }
+
+    unsafe fn paint(&mut self, hwnd: HWND) {
         let mut ps: PAINTSTRUCT = zeroed();
         let target = BeginPaint(hwnd, &mut ps);
+        let r = ps.rcPaint;
+        let Some(dirty) = clip(
+            Area {
+                x: r.left,
+                y: r.top,
+                w: r.right - r.left,
+                h: r.bottom - r.top,
+            },
+            self.frame.w,
+            self.frame.h,
+        ) else {
+            EndPaint(hwnd, &ps);
+            return;
+        };
         let dc = self.frame.dc;
-        BitBlt(dc, 0, 0, self.frame.w, self.frame.h, self.shade.dc, 0, 0, SRCCOPY);
+        let saved = SaveDC(dc);
+        IntersectClipRect(dc, dirty.x, dirty.y, dirty.x + dirty.w, dirty.y + dirty.h);
+        BitBlt(
+            dc,
+            dirty.x,
+            dirty.y,
+            dirty.w,
+            dirty.h,
+            self.shade.dc,
+            dirty.x,
+            dirty.y,
+            SRCCOPY,
+        );
         SetBkMode(dc, TRANSPARENT as _);
 
         if let Some(a) = self.selection.or(self.hover) {
-            BitBlt(dc, a.x, a.y, a.w, a.h, self.original.dc, a.x, a.y, SRCCOPY);
-            self.draw_selection(a);
-            self.draw_size_badge(a);
+            if let Some(inner) = intersect(a, dirty) {
+                BitBlt(
+                    dc,
+                    inner.x,
+                    inner.y,
+                    inner.w,
+                    inner.h,
+                    self.original.dc,
+                    inner.x,
+                    inner.y,
+                    SRCCOPY,
+                );
+            }
+            self.draw_selection(a, dirty);
+            let badge = self.size_badge_rect(a);
+            if intersects(window_shadow_bounds(badge, self.dpi), dirty) {
+                self.draw_size_badge(a, badge, dirty);
+            }
             if !self.dragging && self.selection.is_some() {
-                self.draw_capsule(a);
-                let monitors = enum_monitors();
-                let abs = Rect {
-                    x: a.x + self.vx,
-                    y: a.y + self.vy,
-                    w: a.w,
-                    h: a.h,
-                };
-                if place_outside_selection(abs, (self.u(244), self.u(40)), &monitors, 6).is_none()
-                {
-                    let m = self.monitor;
-                    let hw = self.u(390);
-                    let hh = self.u(28);
-                    let hint_r = Area {
-                        x: m.x + (m.w - hw) / 2,
-                        y: m.y + self.u(14),
-                        w: hw,
-                        h: hh,
-                    };
-                    shadow(&self.frame, hint_r, hh / 2, self.dpi, &WINDOW_SHADOW);
-                    shape(&self.frame, hint_r, hh / 2, 0xEB14201E, 0, self.dpi);
+                self.draw_capsule(a, dirty);
+                if self.show_fullscreen_hint(a) {
+                    let hint_r = self.fullscreen_hint_rect();
+                    if intersects(window_shadow_bounds(hint_r, self.dpi), dirty) {
+                        self.draw_card_shadow(hint_r, hint_r.h / 2, dirty);
+                        if intersects(expand(hint_r, 1), dirty) {
+                            shape(&self.frame, hint_r, hint_r.h / 2, 0xEB14201E, 0, self.dpi);
+                            text(
+                                &self.frame,
+                                hint_r,
+                                "全屏将自动隐藏边框与控制条 · 可按 Ctrl+Shift+F9 或托盘停止",
+                                WHITE,
+                                11,
+                                false,
+                                true,
+                                self.dpi,
+                            );
+                        }
+                    }
+                }
+            }
+        } else if self.start.is_none() {
+            let bar = self.idle_bar_rect();
+            if intersects(window_shadow_bounds(bar, self.dpi), dirty) {
+                self.draw_card_shadow(bar, self.u(21), dirty);
+                if intersects(expand(bar, 1), dirty) {
+                    shape(&self.frame, bar, self.u(21), WHITE, BORDER_SUBTLE, self.dpi);
                     text(
                         &self.frame,
-                        hint_r,
-                        "全屏将自动隐藏边框与控制条 · 可按 Ctrl+Shift+F9 或托盘停止",
-                        WHITE,
-                        11,
+                        bar,
+                        "单击选中窗口 · 拖动框选录屏区域 · Esc 取消",
+                        INK,
+                        12,
                         false,
                         true,
                         self.dpi,
                     );
                 }
             }
-        } else if self.start.is_none() {
-            let m = self.monitor;
-            let bar = Area {
-                x: m.x + (m.w - self.u(360)) / 2,
-                y: m.y + self.u(30),
-                w: self.u(360),
-                h: self.u(42),
-            };
-            shadow(&self.frame, bar, self.u(21), self.dpi, &WINDOW_SHADOW);
-            shape(&self.frame, bar, self.u(21), WHITE, BORDER_SUBTLE, self.dpi);
-            text(
-                &self.frame,
-                bar,
-                "单击选中窗口 · 拖动框选录屏区域 · Esc 取消",
-                INK,
-                12,
-                false,
-                true,
-                self.dpi,
-            );
         }
 
-        let r = ps.rcPaint;
+        RestoreDC(dc, saved);
+        self.painted = Some(self.snapshot());
         BitBlt(
             target,
-            r.left,
-            r.top,
-            r.right - r.left,
-            r.bottom - r.top,
+            dirty.x,
+            dirty.y,
+            dirty.w,
+            dirty.h,
             dc,
-            r.left,
-            r.top,
+            dirty.x,
+            dirty.y,
             SRCCOPY,
         );
         EndPaint(hwnd, &ps);
     }
 
-    unsafe fn draw_selection(&self, a: Area) {
+    unsafe fn draw_selection(&self, a: Area, dirty: Area) {
+        if !intersects(expand(a, 2), dirty) {
+            return;
+        }
         GdiFlush();
         // 外侧 1px 半透白对比边 + 内描边 1px 云母青 #2A8C85
         let outer = inset(a, -1);
@@ -488,40 +860,15 @@ impl PrepareState {
             FrameRect(self.frame.dc, &rc, GetStockObject(DC_BRUSH));
         }
         if self.selection.is_some() && (!self.dragging || self.adjustment.is_some()) {
-            for (hx, hy) in [
-                (-1, -1),
-                (1, -1),
-                (-1, 1),
-                (1, 1),
-                (0, -1),
-                (0, 1),
-                (-1, 0),
-                (1, 0),
-            ] {
-                let w = self.u(if hx == 0 {
-                    16
-                } else if hy == 0 {
-                    6
-                } else {
-                    10
-                });
-                let h = self.u(if hy == 0 {
-                    16
-                } else if hx == 0 {
-                    6
-                } else {
-                    10
-                });
-                let r = Area {
-                    x: a.x + (hx + 1) * a.w / 2 - w / 2,
-                    y: a.y + (hy + 1) * a.h / 2 - h / 2,
-                    w,
-                    h,
-                };
+            let rects = handle_rects(a, self.scale);
+            for (idx, (&(hx, hy), &r)) in HANDLE_POINTS.iter().zip(rects.iter()).enumerate() {
+                if !intersects(expand(r, 1), dirty) {
+                    continue;
+                }
                 let radius = r.w.min(r.h) / 2;
                 let border = if self.adjustment.is_some() {
                     TEAL_PRESSED
-                } else if inset(r, -4).contains(self.pointer) {
+                } else if self.hover_handle == Some(idx) {
                     TEAL_HOVER
                 } else {
                     TEAL
@@ -547,29 +894,23 @@ impl PrepareState {
         }
     }
 
-    unsafe fn draw_size_badge(&self, a: Area) {
-        let m = self.monitor;
+    unsafe fn draw_size_badge(&self, a: Area, badge: Area, dirty: Area) {
         let tag = if self.fullscreen_scope {
             "全屏"
         } else {
             "区域录屏"
         };
         let dim = format!("{} × {}", a.w & !1, a.h & !1);
-        let bw = self.u(156);
-        let bh = self.u(24);
-        let bx = a.x.clamp(m.x, (m.x + m.w - bw).max(m.x));
-        let by = if a.y - self.u(30) >= m.y {
-            a.y - self.u(30)
-        } else {
-            (a.y + self.u(6)).clamp(m.y, (m.y + m.h - bh).max(m.y))
-        };
-        let badge = Area {
+        let Area {
             x: bx,
             y: by,
-            w: bw,
+            w: _,
             h: bh,
-        };
-        shadow(&self.frame, badge, self.u(6), self.dpi, &WINDOW_SHADOW);
+        } = badge;
+        self.draw_card_shadow(badge, self.u(6), dirty);
+        if !intersects(expand(badge, 1), dirty) {
+            return;
+        }
         shape(&self.frame, badge, self.u(6), WHITE, BORDER_SUBTLE, self.dpi);
         text(
             &self.frame,
@@ -596,36 +937,40 @@ impl PrepareState {
         text(&self.frame, pill, tag, TEAL, 10, true, true, self.dpi);
     }
 
-    unsafe fn draw_capsule(&self, sel: Area) {
+    unsafe fn draw_capsule(&self, sel: Area, dirty: Area) {
         let lay = self.capsule(sel);
         let radius = lay.bar.h / 2;
-        shadow(&self.frame, lay.bar, radius, self.dpi, &WINDOW_SHADOW);
-        shape(
-            &self.frame,
-            lay.bar,
-            radius,
-            WHITE,
-            BORDER_SUBTLE,
-            self.dpi,
-        );
-        for d in &lay.dividers {
-            shape(&self.frame, *d, 0, DIVIDER, 0, self.dpi);
-        }
-
         let audio = self.effective_audio();
-        let gif = self.format == RecordFormat::Gif;
+        let bar_face = intersects(expand(lay.bar, 1), dirty);
+        if intersects(window_shadow_bounds(lay.bar, self.dpi), dirty) {
+            self.draw_card_shadow(lay.bar, radius, dirty);
+        }
+        if bar_face {
+            shape(
+                &self.frame,
+                lay.bar,
+                radius,
+                WHITE,
+                BORDER_SUBTLE,
+                self.dpi,
+            );
+            for d in &lay.dividers {
+                shape(&self.frame, *d, 0, DIVIDER, 0, self.dpi);
+            }
 
-        for &(btn, r) in &lay.items {
-            let hover = self.hover_btn == Some(btn);
-            let disabled = btn == PrepBtn::Audio && (gif || !self.audio_caps.any());
-            let active = match btn {
-                PrepBtn::Scope => self.fullscreen_scope,
-                PrepBtn::Format => true,
-                PrepBtn::Audio => !disabled && audio != RecordAudio::Off,
-                PrepBtn::CursorRipple => self.cursor_ripple,
-                PrepBtn::Countdown => self.countdown > 0,
-                _ => false,
-            };
+            let gif = self.format == RecordFormat::Gif;
+
+            for &(btn, r) in &lay.items {
+                let hover = self.hover_btn == Some(btn);
+                let disabled = btn == PrepBtn::Audio && (gif || !self.audio_caps.any());
+                let active = match btn {
+                    PrepBtn::Scope => self.fullscreen_scope,
+                    PrepBtn::Format => true,
+                    PrepBtn::Audio => !disabled && audio != RecordAudio::Off,
+                    PrepBtn::CursorRipple => self.cursor_ripple,
+                    PrepBtn::Countdown => self.countdown > 0,
+                    _ => false,
+                };
             match btn {
                 PrepBtn::Grip => {
                     for ry in [-5, 0, 5] {
@@ -849,78 +1194,83 @@ impl PrepareState {
                 }
                 _ => {}
             }
+            }
         }
 
         // 二级音频气泡（含 6px 指向三角）
         if let Some((pop, arrow_x, below)) = lay.popover {
-            let pr = pop.h / 2;
-            shadow(&self.frame, pop, pr, self.dpi, &WINDOW_SHADOW);
-            shape(&self.frame, pop, pr, WHITE, BORDER_SUBTLE, self.dpi);
-            draw_popover_arrow(&self.frame, pop, arrow_x, below, self.u(6), self.dpi);
+            if intersects(self.popover_bounds(pop), dirty) {
+                let pr = pop.h / 2;
+                self.draw_card_shadow(pop, pr, dirty);
+                if intersects(expand(pop, self.u(6) + 2), dirty) {
+                    shape(&self.frame, pop, pr, WHITE, BORDER_SUBTLE, self.dpi);
+                    draw_popover_arrow(&self.frame, pop, arrow_x, below, self.u(6), self.dpi);
 
-            if let Some(div) = lay.pop_divider {
-                shape(&self.frame, div, 0, DIVIDER, 0, self.dpi);
-            }
-            text(
-                &self.frame,
-                Area {
-                    x: pop.x + self.u(12),
-                    y: pop.y,
-                    w: self.u(30),
-                    h: pop.h,
-                },
-                "开启",
-                INK,
-                12,
-                true,
-                false,
-                self.dpi,
-            );
-            for &(btn, r) in &lay.pop_items {
-                match btn {
-                    PrepBtn::AudioSwitch => {
-                        let on = audio != RecordAudio::Off;
-                        toggle(
-                            &self.frame,
-                            r,
-                            f32::from(on),
-                            self.hover_btn == Some(btn),
-                            self.dpi,
-                        );
+                    if let Some(div) = lay.pop_divider {
+                        shape(&self.frame, div, 0, DIVIDER, 0, self.dpi);
                     }
-                    PrepBtn::AudioChip(kind) => {
-                        let supported = self.audio_caps.supports(kind);
-                        let selected = audio == kind;
-                        let hover = self.hover_btn == Some(btn) && supported;
-                        let (bg, border, fg) = if !supported {
-                            (0xFFF5F8F7, 0, HINT)
-                        } else if selected {
-                            (TEAL, TEAL, WHITE)
-                        } else if hover {
-                            (TINT_SOFT, TEAL, TEAL)
-                        } else {
-                            (0xFFF1F5F4, 0, SECONDARY)
-                        };
-                        shape(&self.frame, r, r.h / 2, bg, border, self.dpi);
-                        let label = match kind {
-                            RecordAudio::System => "系统",
-                            RecordAudio::Mic => "麦克风",
-                            RecordAudio::Both => "全录",
-                            RecordAudio::Off => "",
-                        };
-                        text(&self.frame, r, label, fg, 11, true, true, self.dpi);
+                    text(
+                        &self.frame,
+                        Area {
+                            x: pop.x + self.u(12),
+                            y: pop.y,
+                            w: self.u(30),
+                            h: pop.h,
+                        },
+                        "开启",
+                        INK,
+                        12,
+                        true,
+                        false,
+                        self.dpi,
+                    );
+                    for &(btn, r) in &lay.pop_items {
+                        match btn {
+                            PrepBtn::AudioSwitch => {
+                                let on = audio != RecordAudio::Off;
+                                toggle(
+                                    &self.frame,
+                                    r,
+                                    f32::from(on),
+                                    self.hover_btn == Some(btn),
+                                    self.dpi,
+                                );
+                            }
+                            PrepBtn::AudioChip(kind) => {
+                                let supported = self.audio_caps.supports(kind);
+                                let selected = audio == kind;
+                                let hover = self.hover_btn == Some(btn) && supported;
+                                let (bg, border, fg) = if !supported {
+                                    (0xFFF5F8F7, 0, HINT)
+                                } else if selected {
+                                    (TEAL, TEAL, WHITE)
+                                } else if hover {
+                                    (TINT_SOFT, TEAL, TEAL)
+                                } else {
+                                    (0xFFF1F5F4, 0, SECONDARY)
+                                };
+                                shape(&self.frame, r, r.h / 2, bg, border, self.dpi);
+                                let label = match kind {
+                                    RecordAudio::System => "系统",
+                                    RecordAudio::Mic => "麦克风",
+                                    RecordAudio::Both => "全录",
+                                    RecordAudio::Off => "",
+                                };
+                                text(&self.frame, r, label, fg, 11, true, true, self.dpi);
+                            }
+                            _ => {}
+                        }
                     }
-                    _ => {}
                 }
             }
         }
 
         // Hover 提示条
-        if let Some(btn) = self.hover_btn {
-            if let Some((_, br)) = lay.items.iter().find(|(b, _)| *b == btn) {
-                if let Some(tip) = self.tooltip(btn) {
-                    self.draw_tooltip(lay.bar, *br, &tip, lay.popover.is_some());
-                }
+        if let Some((tip_rect, tip)) = self.tooltip_for(&lay) {
+            if intersects(expand(tip_rect, 1), dirty) || (bar_face && intersects(tip_rect, lay.bar))
+            {
+                shape(&self.frame, tip_rect, self.u(6), 0xEB14201E, 0, self.dpi);
+                text(&self.frame, tip_rect, &tip, WHITE, 11, false, true, self.dpi);
             }
         }
     }
@@ -963,27 +1313,6 @@ impl PrepareState {
             _ => return None,
         })
     }
-
-    unsafe fn draw_tooltip(&self, bar: Area, btn_rect: Area, tip: &str, pop_below: bool) {
-        let m = self.monitor;
-        let tw = self.u((tip.chars().count() as i32 * 12 + 20).clamp(64, 240));
-        let th = self.u(26);
-        let tx = (btn_rect.x + (btn_rect.w - tw) / 2).clamp(m.x, (m.x + m.w - tw).max(m.x));
-        let gap = self.u(8);
-        let ty = if bar.y - gap - th >= m.y && (pop_below || bar.y + bar.h + gap + th > m.y + m.h) {
-            bar.y - gap - th
-        } else {
-            (bar.y + bar.h + gap).clamp(m.y, (m.y + m.h - th).max(m.y))
-        };
-        let rect = Area {
-            x: tx,
-            y: ty,
-            w: tw,
-            h: th,
-        };
-        shape(&self.frame, rect, self.u(6), 0xEB14201E, 0, self.dpi);
-        text(&self.frame, rect, tip, WHITE, 11, false, true, self.dpi);
-    }
 }
 
 pub struct PrepareOverlay {
@@ -1009,6 +1338,7 @@ impl PrepareOverlay {
         let shade = Surface::new(vw, vh)?;
         let frame = Surface::new(vw, vh)?;
         let windows = snapshot(vx, vy, vw, vh);
+        let monitors = enum_monitors();
         let screen = GetDC(null_mut());
         let ok = BitBlt(original.dc, 0, 0, vw, vh, screen, vx, vy, SRCCOPY | CAPTUREBLT);
         ReleaseDC(null_mut(), screen);
@@ -1026,7 +1356,9 @@ impl PrepareOverlay {
             dst[3] = 255;
         }
 
-        shell::register(PREPARE_CLASS, Some(prepare_proc))?;
+        let cursors = CursorSet::load()?;
+        let initial_cursor = cursors.cross;
+        register_prepare_class()?;
 
         let mut cursor = zeroed();
         GetCursorPos(&mut cursor);
@@ -1095,7 +1427,9 @@ impl PrepareOverlay {
             frame,
             font_ui: font(12, dpi, false, false),
             font_bold: font(12, dpi, true, false),
+            cursors,
             windows,
+            monitors,
             monitor: mon,
             scale,
             dpi,
@@ -1120,13 +1454,15 @@ impl PrepareOverlay {
             bar_pos: None,
             bar_drag: None,
             hover_btn: None,
+            hover_handle: None,
             down_btn: None,
+            painted: None,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
-        SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
+        SetCursor(initial_cursor);
         Ok(Self { hwnd })
     }
 
@@ -1178,6 +1514,27 @@ impl Drop for PrepareOverlay {
     }
 }
 
+unsafe fn register_prepare_class() -> Result<()> {
+    let instance = GetModuleHandleW(null());
+    let class = wide(PREPARE_CLASS);
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(prepare_proc),
+        hInstance: instance,
+        lpszClassName: class.as_ptr(),
+        // 与截图覆盖层一致保持 hCursor 为 NULL，避免 DefWindowProcW 在 WM_SETCURSOR
+        // 中将十字准心改回默认箭头导致快速滑动闪烁与高回报率鼠标抖动。
+        hCursor: null_mut(),
+        ..zeroed()
+    };
+    if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+        return Err(format!(
+            "无法注册录屏选区窗口：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 unsafe extern "system" fn prepare_proc(
     hwnd: HWND,
     msg: u32,
@@ -1195,6 +1552,29 @@ unsafe extern "system" fn prepare_proc(
             0
         }
         WM_ERASEBKGND => 1,
+        WM_SETCURSOR => {
+            if (l as u32 & 0xFFFF) == HTCLIENT {
+                let pointer = if st.bar_drag.is_some()
+                    || st.adjustment.is_some()
+                    || st.start.is_some()
+                {
+                    st.pointer
+                } else {
+                    let mut pt: POINT = zeroed();
+                    if GetCursorPos(&mut pt) != 0 {
+                        (
+                            (pt.x - st.vx).clamp(0, st.vw - 1),
+                            (pt.y - st.vy).clamp(0, st.vh - 1),
+                        )
+                    } else {
+                        st.pointer
+                    }
+                };
+                st.apply_cursor(st.cursor_at(pointer));
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        }
         WM_NCDESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));
@@ -1203,7 +1583,7 @@ unsafe extern "system" fn prepare_proc(
         WM_RBUTTONDOWN => {
             if st.audio_popover {
                 st.audio_popover = false;
-                InvalidateRect(hwnd, null(), 0);
+                st.invalidate_capsule_diff(hwnd);
             } else {
                 PostMessageW(st.tray, tray::RECORD_NOTIFY, NOTIFY_PREPARE_CANCEL, 0);
             }
@@ -1214,7 +1594,7 @@ unsafe extern "system" fn prepare_proc(
                 VK_ESCAPE => {
                     if st.audio_popover {
                         st.audio_popover = false;
-                        InvalidateRect(hwnd, null(), 0);
+                        st.invalidate_capsule_diff(hwnd);
                     } else {
                         PostMessageW(st.tray, tray::RECORD_NOTIFY, NOTIFY_PREPARE_CANCEL, 0);
                     }
@@ -1246,6 +1626,7 @@ unsafe extern "system" fn prepare_proc(
                     if let Some(a) = st.selection {
                         let lay = st.capsule(a);
                         st.bar_drag = Some((p, (lay.bar.x, lay.bar.y)));
+                        st.apply_cursor(PrepareCursor::SizeAll);
                         SetCapture(hwnd);
                     }
                 }
@@ -1259,14 +1640,14 @@ unsafe extern "system" fn prepare_proc(
                     )
                 {
                     st.audio_popover = false;
+                    st.invalidate_capsule_diff(hwnd);
                 }
-                InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
 
             if st.audio_popover {
                 st.audio_popover = false;
-                InvalidateRect(hwnd, null(), 0);
+                st.invalidate_capsule_diff(hwnd);
                 return 0;
             }
 
@@ -1276,6 +1657,7 @@ unsafe extern "system" fn prepare_proc(
             {
                 st.fullscreen_scope = false;
                 st.adjustment = Some((a, p, handle));
+                st.apply_cursor(st.cursor_at(p));
                 SetCapture(hwnd);
             } else {
                 st.fullscreen_scope = false;
@@ -1284,31 +1666,39 @@ unsafe extern "system" fn prepare_proc(
                 st.selection = None;
                 st.dragging = false;
                 st.hover = st.windows.iter().copied().find(|r| r.contains(p));
+                st.hover_btn = None;
+                st.hover_handle = None;
+                st.apply_cursor(PrepareCursor::Cross);
                 SetCapture(hwnd);
             }
-            InvalidateRect(hwnd, null(), 0);
+            st.invalidate_scene_diff(hwnd);
             0
         }
         WM_MOUSEMOVE | WM_LBUTTONUP => {
             let p = shell::point(l);
-            let mut pt = POINT {
+            let pt = POINT {
                 x: p.0 + st.vx,
                 y: p.1 + st.vy,
             };
-            let prev = st.pointer;
-            st.pointer = (p.0.clamp(0, st.vw - 1), p.1.clamp(0, st.vh - 1));
-            st.pointer_monitor = monitor_at(pt, st.vx, st.vy, st.vw, st.vh);
+            let clamped = (p.0.clamp(0, st.vw - 1), p.1.clamp(0, st.vh - 1));
+            st.pointer = clamped;
+            st.pointer_monitor = st.monitor_for(pt, p, clamped);
 
             if let Some((anchor, orig)) = st.bar_drag {
                 let dx = p.0 - anchor.0;
                 let dy = p.1 - anchor.1;
-                st.bar_pos = Some((orig.0 + dx, orig.1 + dy));
+                let next_pos = Some((orig.0 + dx, orig.1 + dy));
+                let moved = next_pos != st.bar_pos;
+                st.bar_pos = next_pos;
                 if msg == WM_LBUTTONUP {
                     st.bar_drag = None;
                     st.down_btn = None;
                     ReleaseCapture();
+                    st.apply_cursor(st.cursor_at(st.pointer));
                 }
-                InvalidateRect(hwnd, null(), 0);
+                if moved {
+                    st.invalidate_capsule_diff(hwnd);
+                }
                 return 0;
             }
 
@@ -1323,15 +1713,23 @@ unsafe extern "system" fn prepare_proc(
                         ..a
                     }
                 };
+                let old_selection = st.selection;
+                let old_monitor = st.monitor;
                 st.selection = Some(next);
                 st.monitor = st.pointer_monitor;
                 st.bar_pos = None;
                 st.dragging = msg != WM_LBUTTONUP;
                 if !st.dragging {
                     st.adjustment = None;
+                    st.hover_handle = hovered_handle(next, st.pointer, st.scale);
                     ReleaseCapture();
+                    st.apply_cursor(st.cursor_at(st.pointer));
                 }
-                InvalidateRect(hwnd, null(), 0);
+                if st.monitor != old_monitor {
+                    st.invalidate_all(hwnd);
+                } else if st.selection != old_selection || msg == WM_LBUTTONUP {
+                    st.invalidate_scene_diff(hwnd);
+                }
                 return 0;
             }
 
@@ -1343,6 +1741,10 @@ unsafe extern "system" fn prepare_proc(
                 if a.y + a.h == st.vh - 1 {
                     a.h += 1;
                 }
+                let old_selection = st.selection;
+                let old_hover = st.hover;
+                let old_dragging = st.dragging;
+                let old_monitor = st.monitor;
                 st.dragging |= a.w >= GetSystemMetrics(SM_CXDRAG).max(2)
                     || a.h >= GetSystemMetrics(SM_CYDRAG).max(2);
                 if st.dragging {
@@ -1352,13 +1754,25 @@ unsafe extern "system" fn prepare_proc(
                     st.selection = st.windows.iter().copied().find(|r| r.contains(anchor));
                     st.hover = None;
                 }
-                st.monitor = monitor_at(pt, st.vx, st.vy, st.vw, st.vh);
+                st.monitor = st.pointer_monitor;
                 if msg == WM_LBUTTONUP {
                     st.dragging = false;
                     st.start = None;
+                    st.hover_handle = st
+                        .selection
+                        .and_then(|s| hovered_handle(s, st.pointer, st.scale));
                     ReleaseCapture();
+                    st.apply_cursor(st.cursor_at(st.pointer));
                 }
-                InvalidateRect(hwnd, null(), 0);
+                if st.monitor != old_monitor {
+                    st.invalidate_all(hwnd);
+                } else if st.selection != old_selection
+                    || st.hover != old_hover
+                    || st.dragging != old_dragging
+                    || msg == WM_LBUTTONUP
+                {
+                    st.invalidate_scene_diff(hwnd);
+                }
                 return 0;
             }
 
@@ -1371,8 +1785,9 @@ unsafe extern "system" fn prepare_proc(
                 let clicked = st.down_btn.take().filter(|b| Some(*b) == btn);
                 if let Some(b) = clicked {
                     handle_prepare_click(hwnd, st, b);
+                    st.invalidate_all(hwnd);
+                    st.apply_cursor(st.cursor_at(st.pointer));
                 }
-                InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
 
@@ -1380,34 +1795,37 @@ unsafe extern "system" fn prepare_proc(
                 .selection
                 .filter(|_| !st.dragging && btn.is_none())
                 .and_then(|a| Handle::hit(a, st.pointer, st.scale));
-            SetCursor(if btn == Some(PrepBtn::Grip) {
-                LoadCursorW(null_mut(), IDC_SIZEALL)
-            } else if btn.is_some() {
-                LoadCursorW(null_mut(), IDC_HAND)
-            } else if let Some(h) = handle {
-                LoadCursorW(null_mut(), h.cursor())
+            let handle_hover = if btn.is_none() && !st.dragging {
+                st.selection
+                    .and_then(|a| hovered_handle(a, st.pointer, st.scale))
             } else {
-                LoadCursorW(null_mut(), IDC_CROSS)
-            });
+                None
+            };
+            st.apply_cursor(resolve_prepare_cursor(
+                false,
+                false,
+                None,
+                false,
+                btn == Some(PrepBtn::Grip),
+                btn.is_some(),
+                handle.map(|h| cursor_from_id(h.cursor())),
+            ));
 
-            if btn != st.hover_btn {
+            if btn != st.hover_btn || handle_hover != st.hover_handle {
                 st.hover_btn = btn;
-                InvalidateRect(hwnd, null(), 0);
+                st.hover_handle = handle_hover;
+                st.invalidate_hover_diff(hwnd);
             } else if st.selection.is_none() {
-                pt = POINT {
-                    x: st.pointer.0 + st.vx,
-                    y: st.pointer.1 + st.vy,
-                };
                 let next = st.windows.iter().copied().find(|r| r.contains(st.pointer));
-                let m = monitor_at(pt, st.vx, st.vy, st.vw, st.vh);
-                if next != st.hover || m != st.monitor {
+                let m = st.pointer_monitor;
+                if m != st.monitor {
                     st.hover = next;
                     st.monitor = m;
-                    InvalidateRect(hwnd, null(), 0);
+                    st.invalidate_all(hwnd);
+                } else if next != st.hover {
+                    st.hover = next;
+                    st.invalidate_scene_diff(hwnd);
                 }
-            } else if prev != st.pointer && btn.is_none() {
-                // 手柄悬停高亮重绘
-                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -1806,6 +2224,17 @@ enum MiniBtn {
     ConfirmDiscard,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct MiniVisual {
+    paused: bool,
+    muted: bool,
+    elapsed_secs: u64,
+    pulse_frame: u8,
+    confirm_cancel: bool,
+    hover: Option<MiniBtn>,
+    alpha: u8,
+}
+
 struct MiniState {
     tray: HWND,
     dpi: u32,
@@ -1815,6 +2244,10 @@ struct MiniState {
     margin: i32,
     bar_w: i32,
     bar_h: i32,
+    // 预渲染固定阴影与白色胶囊底图，并复用帧缓冲，避免 150ms 定时器反复创建 DIB 和重算高斯模糊阴影。
+    base: Surface,
+    frame: Surface,
+    last_visual: Option<MiniVisual>,
     format: RecordFormat,
     fps: u32,
     has_audio: bool,
@@ -1895,13 +2328,23 @@ impl MiniState {
             .map(|(b, _)| b)
     }
 
-    unsafe fn draw(&self, hwnd: HWND) -> Result<()> {
-        let surf = Surface::new(self.win_w, self.win_h)?;
-        surf.bits
-            .write_bytes(0, (self.win_w * self.win_h * 4) as usize);
+    fn visual(&self) -> MiniVisual {
+        MiniVisual {
+            paused: self.paused,
+            muted: self.muted,
+            elapsed_secs: self.elapsed_secs,
+            pulse_frame: if self.paused { 0 } else { self.pulse_step % 8 },
+            confirm_cancel: self.confirm_cancel,
+            hover: self.hover,
+            alpha: self.alpha,
+        }
+    }
+
+    unsafe fn draw(&mut self, hwnd: HWND) -> Result<()> {
+        let px_len = (self.win_w * self.win_h * 4) as usize;
+        std::ptr::copy_nonoverlapping(self.base.bits, self.frame.bits, px_len);
+        let surf = &self.frame;
         let bar = self.bar_area();
-        shadow(&surf, bar, bar.h / 2, self.dpi, &WINDOW_SHADOW);
-        shape(&surf, bar, bar.h / 2, WHITE, BORDER_SUBTLE, self.dpi);
 
         if self.confirm_cancel {
             text(
@@ -2117,15 +2560,18 @@ impl MiniState {
             }
         }
 
+        let visual = self.visual();
         present_alpha(
             hwnd,
-            &surf,
+            &self.frame,
             Some(POINT {
                 x: self.origin.0,
                 y: self.origin.1,
             }),
             self.alpha,
-        )
+        )?;
+        self.last_visual = Some(visual);
+        Ok(())
     }
 }
 
@@ -2165,6 +2611,19 @@ impl MiniBar {
         let win_h = bar_h + 2 * margin;
         let origin = (bx - margin, by - margin);
 
+        let base = Surface::new(win_w, win_h)?;
+        base.bits.write_bytes(0, (win_w * win_h * 4) as usize);
+        let base_bar = Area {
+            x: margin,
+            y: margin,
+            w: bar_w,
+            h: bar_h,
+        };
+        shadow(&base, base_bar, base_bar.h / 2, dpi, &WINDOW_SHADOW);
+        shape(&base, base_bar, base_bar.h / 2, WHITE, BORDER_SUBTLE, dpi);
+        GdiFlush();
+        let frame = Surface::new(win_w, win_h)?;
+
         let mut cursor = zeroed();
         GetCursorPos(&mut cursor);
 
@@ -2177,6 +2636,9 @@ impl MiniBar {
             margin,
             bar_w,
             bar_h,
+            base,
+            frame,
+            last_visual: None,
             format,
             fps,
             has_audio,
@@ -2210,13 +2672,14 @@ impl MiniBar {
             return Err("无法创建录制控制条。".into());
         }
         let window = Self { hwnd, state };
-        window.state.borrow().draw(window.hwnd)?;
+        window.state.borrow_mut().draw(window.hwnd)?;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         Ok(Some(window))
     }
 
     pub unsafe fn sync(&self, paused: bool, muted: bool, elapsed_secs: u64) -> Result<()> {
         let mut st = self.state.borrow_mut();
+        let prev_alpha = st.alpha;
         st.paused = paused;
         st.muted = muted;
         st.elapsed_secs = elapsed_secs;
@@ -2241,6 +2704,13 @@ impl MiniBar {
             st.alpha = 255;
         } else if now.duration_since(st.last_move_at).as_millis() > 3000 {
             st.alpha = st.alpha.saturating_sub(64);
+        }
+        // 已完全淡出或状态未变化时跳过重绘，减少录屏期间 UI 线程负担。
+        if st.alpha == 0 && prev_alpha == 0 {
+            return Ok(());
+        }
+        if st.last_visual == Some(st.visual()) {
+            return Ok(());
         }
         st.draw(self.hwnd)
     }
@@ -2292,10 +2762,11 @@ unsafe extern "system" fn minibar_proc(
         }
         WM_MOUSEMOVE => {
             let mut st = cell.borrow_mut();
+            let prev_alpha = st.alpha;
             st.alpha = 255;
             st.last_move_at = Instant::now();
             let hit = st.hit(shell::point(l));
-            if hit != st.hover {
+            if hit != st.hover || prev_alpha != 255 {
                 st.hover = hit;
                 let _ = st.draw(hwnd);
             }
@@ -2310,19 +2781,25 @@ unsafe extern "system" fn minibar_proc(
         }
         WM_MOUSELEAVE => {
             let mut st = cell.borrow_mut();
-            st.hover = None;
-            st.down = None;
-            let _ = st.draw(hwnd);
+            if st.hover.is_some() || st.down.is_some() {
+                st.hover = None;
+                st.down = None;
+                let _ = st.draw(hwnd);
+            }
             0
         }
         WM_LBUTTONDOWN => {
             SetCapture(hwnd);
             let mut st = cell.borrow_mut();
+            let prev_alpha = st.alpha;
             st.alpha = 255;
             st.last_move_at = Instant::now();
-            st.down = st.hit(shell::point(l));
-            st.hover = st.down;
-            let _ = st.draw(hwnd);
+            let hit = st.hit(shell::point(l));
+            st.down = hit;
+            if hit != st.hover || prev_alpha != 255 {
+                st.hover = hit;
+                let _ = st.draw(hwnd);
+            }
             0
         }
         WM_LBUTTONUP => {

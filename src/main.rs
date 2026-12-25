@@ -65,6 +65,9 @@ mod record_output;
 #[cfg(all(test, not(windows)))]
 #[path = "tools/record/audio.rs"]
 mod record_audio_test;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/record/prepare_damage.rs"]
+mod record_prepare_damage_test;
 
 #[cfg(windows)]
 fn main() {

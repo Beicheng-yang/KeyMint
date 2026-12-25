@@ -356,6 +356,20 @@ impl<Q, U> Drop for StartupGuard<Q, U> {
     }
 }
 
+/// 计算下一帧抓帧目标 QPC，避免单帧偏慢时连续零休眠调用 BitBlt 拖垮 DWM 与鼠标响应。
+/// 正常耗时仍按原 `next_tick + interval_ticks` 节拍保持稳定帧率；
+/// 若本帧结束时距下一拍不足 `interval / 4`，则至少留出四分之一帧间隔的喘息窗口；
+/// 若已落后超过一帧，则从当前时刻重新排程，防止卡顿后爆发补抓。
+pub fn next_capture_tick(next_tick: u64, after: u64, interval_ticks: u64) -> u64 {
+    let interval = interval_ticks.max(1);
+    let scheduled = next_tick.saturating_add(interval);
+    if after > scheduled.saturating_add(interval) {
+        after.saturating_add(interval)
+    } else {
+        scheduled.max(after.saturating_add(interval / 4))
+    }
+}
+
 pub(super) fn join_capture(handle: JoinHandle<Result<(), String>>) -> Result<(), String> {
     handle
         .join()
@@ -663,6 +677,9 @@ pub mod win_capture {
                             continue;
                         }
                         let capture_qpc = qpc_now();
+                        // 持续抓帧循环仅用 SRCCOPY，避免 CAPTUREBLT 在 Intel 核显 WDDM/DWM 上
+                        // 每帧强制分层窗口同步合成与显存回读，导致硬件光标/桌面掉帧卡顿；
+                        // 外框与迷你条严格位于选区外，光标在 cursor_ripple 开启时由下方 DrawIconEx 手动绘制。
                         if BitBlt(
                             surf.dc,
                             0,
@@ -672,7 +689,7 @@ pub mod win_capture {
                             screen_dc,
                             sel.x,
                             sel.y,
-                            SRCCOPY | CAPTUREBLT,
+                            SRCCOPY,
                         ) != 0
                         {
                             if cursor_ripple {
@@ -717,11 +734,8 @@ pub mod win_capture {
                                 pts_100ns: pts,
                             });
                         }
-                        next_tick += interval_ticks;
                         let after = qpc_now();
-                        if after > next_tick + interval_ticks * 2 {
-                            next_tick = after + interval_ticks;
-                        }
+                        next_tick = next_capture_tick(next_tick, after, interval_ticks);
                     }
                     Ok(())
                 })
@@ -995,5 +1009,20 @@ mod tests {
         ctrl.set_paused(true);
         ctrl.signal_stop(false);
         assert!(!ctrl.wait_while_paused());
+    }
+
+    #[test]
+    fn next_capture_tick_preserves_cadence_and_yields_when_behind() {
+        let interval = 1000;
+        // 正常耗时：严格保持原定节拍，不产生漂移。
+        assert_eq!(next_capture_tick(10_000, 10_200, interval), 11_000);
+        assert_eq!(next_capture_tick(10_000, 10_750, interval), 11_000);
+        // 略微偏慢：至少留出 interval / 4 喘息窗口，避免零休眠连续抓帧。
+        assert_eq!(next_capture_tick(10_000, 10_900, interval), 11_150);
+        assert_eq!(next_capture_tick(10_000, 11_200, interval), 11_450);
+        // 严重落后（超过一帧）：直接从当前时刻重新排程，防止爆发补抓。
+        assert_eq!(next_capture_tick(10_000, 12_500, interval), 13_500);
+        // 间隔为 0 时防除零/不卡死。
+        assert_eq!(next_capture_tick(100, 100, 0), 101);
     }
 }

@@ -5,6 +5,7 @@ pub mod audio;
 pub mod capture;
 pub mod gif;
 pub mod mp4;
+mod prepare_damage;
 pub mod session;
 pub mod windows;
 
