@@ -223,18 +223,12 @@ impl Drop for View {
     }
 }
 
-unsafe fn client(hwnd: HWND) -> (i32, i32) {
-    let mut r: RECT = zeroed();
-    GetClientRect(hwnd, &mut r);
-    (r.right, r.bottom)
-}
-
 unsafe fn state(hwnd: HWND) -> *mut RefCell<View> {
     GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut _
 }
 
 unsafe fn layout(hwnd: HWND, view: &View) -> Layout {
-    let (w, h) = client(hwnd);
+    let (w, h) = shell::client_size(hwnd);
     Layout::new(w, h, view.dpi, view.ratio)
 }
 
@@ -270,7 +264,7 @@ unsafe fn scroll_info(hwnd: HWND) -> (i32, i32) {
 unsafe fn scroll_thumb(hwnd: HWND, l: &Layout, dpi: u32) -> Option<(i32, i32, Area)> {
     let (line, count) = scroll_info(hwnd);
     let edit = GetDlgItem(hwnd, EDIT);
-    let (_, height) = client(edit);
+    let (_, height) = shell::client_size(edit);
     let dc = GetDC(edit);
     let previous = SelectObject(dc, SendMessageW(edit, WM_GETFONT, 0, 0) as HFONT);
     let mut metrics: TEXTMETRICW = zeroed();
@@ -304,7 +298,7 @@ unsafe fn scroll_to(hwnd: HWND, cell: &RefCell<View>, y: i32) {
 }
 
 unsafe fn paint(hwnd: HWND, v: &mut View, dc: HDC) -> Result<()> {
-    let (w, h) = client(hwnd);
+    let (w, h) = shell::client_size(hwnd);
     if w == 0 || h == 0 {
         return Ok(());
     }
@@ -686,13 +680,6 @@ unsafe extern "system" fn control_proc(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM)
     result
 }
 
-unsafe fn work_area(hwnd: HWND) -> RECT {
-    let mut info: MONITORINFO = zeroed();
-    info.cbSize = size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
-    info.rcWork
-}
-
 unsafe fn fail(hwnd: HWND, cell: &RefCell<View>, e: String) {
     let ptr = std::ptr::from_ref(cell);
     let init = cell.borrow().init;
@@ -952,7 +939,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             let dpi = cell.borrow().dpi;
             let inset = px(5, dpi) * 2;
             let info = &mut *(l as *mut MINMAXINFO);
-            let work = work_area(hwnd);
+            let work = shell::work_area(hwnd);
             info.ptMinTrackSize = POINT {
                 x: px(640, dpi) - inset,
                 y: px(420, dpi) - inset,
@@ -969,7 +956,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             ScreenToClient(hwnd, &mut p);
             let v = cell.borrow();
             let lay = layout(hwnd, &v);
-            let (width, height) = client(hwnd);
+            let (width, height) = shell::client_size(hwnd);
             let edge = px(6, v.dpi);
             let corner = px(10, v.dpi);
             let hit = match (p.x, p.y) {
@@ -1022,7 +1009,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             if let Some((target, last)) = view.drag {
                 match target {
                     Target::Split => {
-                        let (width, _) = client(hwnd);
+                        let (width, _) = shell::client_size(hwnd);
                         let min = px(280, view.dpi);
                         view.ratio =
                             f64::from(at.0.clamp(min, (width - min).max(min))) / f64::from(width);
@@ -1340,14 +1327,8 @@ pub(super) unsafe fn show(
     init.error.map_or(Ok(()), Err)
 }
 
-pub(super) unsafe fn handle_dialog_message(msg: &MSG) -> bool {
-    if msg.hwnd.is_null() {
-        return false;
-    }
-    let root = GetAncestor(msg.hwnd, GA_ROOT);
-    let active = WINDOWS.with(|windows| windows.borrow().contains(&root));
-    // IsDialogMessageW can dispatch a close synchronously.
-    active && IsDialogMessageW(root, msg) != 0
+pub(crate) unsafe fn handle_dialog_message(msg: &MSG) -> bool {
+    WINDOWS.with(|windows| shell::dialog_message(windows, msg))
 }
 
 pub(super) unsafe fn has_copying() -> bool {
@@ -1358,19 +1339,14 @@ pub(super) unsafe fn has_copying() -> bool {
     })
 }
 
-pub(super) unsafe fn has_editing() -> bool {
-    WINDOWS.with(|windows| {
+pub(crate) fn has_editing() -> bool {
+    WINDOWS.with(|windows| unsafe {
         windows.borrow().iter().any(|&window| {
             state(window).as_ref().is_some_and(|cell| cell.borrow().editing)
         })
     })
 }
 
-pub(super) unsafe fn close_all() {
-    let windows = WINDOWS.with(|windows| windows.borrow().clone());
-    for window in windows {
-        if IsWindow(window) != 0 {
-            DestroyWindow(window);
-        }
-    }
+pub(crate) unsafe fn close_all() {
+    WINDOWS.with(|windows| shell::close_dialogs(windows));
 }

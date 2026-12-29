@@ -29,6 +29,4 @@ pub(crate) unsafe fn show_error(hwnd: HWND, error: &str) {
     );
 }
 
-pub(crate) fn copy_text(text: &[u16]) -> Result<crate::tools::clipboard::monitor::CopyReply> {
-    crate::tools::clipboard::monitor::write_text(text)
-}
+pub(crate) use crate::tools::clipboard::monitor::write_text as copy_text;

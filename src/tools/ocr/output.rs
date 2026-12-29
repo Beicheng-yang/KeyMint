@@ -23,6 +23,7 @@ pub(crate) struct Rect {
 #[derive(Debug)]
 pub(crate) struct OcrLine {
     /// 左上、右上、右下、左下，使用原图像素坐标。
+    #[cfg(test)]
     pub quad: [Point; 4],
     pub rect: Rect,
     pub text: String,
@@ -147,6 +148,7 @@ fn parse_log(log: &str, area: ImageArea) -> Result<OcrOutput, String> {
                 bottom: quad.iter().map(|p| p.y).max().unwrap(),
             };
             Some(OcrLine {
+                #[cfg(test)]
                 quad,
                 rect,
                 text: text.to_owned(),

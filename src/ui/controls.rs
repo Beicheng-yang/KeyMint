@@ -183,12 +183,11 @@ pub unsafe fn font(size: i32, dpi: u32, bold: bool, latin: bool) -> HFONT {
         CLIP_DEFAULT_PRECIS as u32,
         ANTIALIASED_QUALITY as u32,
         DEFAULT_PITCH as u32,
-        wide(if latin {
-            "Segoe UI"
+        if latin {
+            windows_sys::w!("Segoe UI")
         } else {
-            "Microsoft YaHei UI"
-        })
-        .as_ptr(),
+            windows_sys::w!("Microsoft YaHei UI")
+        },
     )
 }
 
@@ -219,30 +218,37 @@ unsafe fn text_impl(
     centered: bool,
     dpi: u32,
     mono: bool,
-) -> i32 {
-    let fonts = [font(size, dpi, bold, false), font(size, dpi, bold, true)];
-    let old = SelectObject(s.dc, fonts[0]);
-    let mut runs = Vec::<(bool, Vec<u16>)>::new();
+) {
+    // 每段只记 UTF-16 结束位置和测量结果，等宽数字仍逐个居中。
+    let mut chars = Vec::with_capacity(label.len());
+    let mut runs = Vec::<(bool, usize, SIZE)>::new();
     for ch in label.chars() {
-        let latin = ch.is_ascii_digit() || ch.is_ascii_alphabetic() || mono;
+        let latin = mono || ch.is_ascii_alphanumeric();
+        chars.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
         if mono || runs.last().is_none_or(|run| run.0 != latin) {
-            runs.push((latin, Vec::new()));
+            runs.push((latin, chars.len(), zeroed()));
+        } else {
+            runs.last_mut().unwrap().1 = chars.len();
         }
-        runs.last_mut()
-            .unwrap()
-            .1
-            .extend_from_slice(ch.encode_utf16(&mut [0; 2]));
     }
-    let metrics: Vec<_> = runs
-        .iter()
-        .map(|(latin, chars)| {
-            SelectObject(s.dc, fonts[usize::from(*latin)]);
-            let mut extent: SIZE = zeroed();
-            GetTextExtentPoint32W(s.dc, chars.as_ptr(), chars.len() as i32, &mut extent);
-            extent
-        })
-        .collect();
-    let width = metrics.iter().map(|m| m.cx).sum::<i32>();
+    let mut fonts: [HFONT; 2] = [null_mut(); 2];
+    let mut old: HGDIOBJ = null_mut();
+    let mut width = 0;
+    let mut start = 0;
+    for (latin, end, extent) in &mut runs {
+        let handle = &mut fonts[usize::from(*latin)];
+        if handle.is_null() {
+            *handle = font(size, dpi, bold, *latin);
+        }
+        let previous = SelectObject(s.dc, *handle);
+        if old.is_null() {
+            old = previous;
+        }
+        let run = &chars[start..*end];
+        GetTextExtentPoint32W(s.dc, run.as_ptr(), run.len() as i32, extent);
+        width += extent.cx;
+        start = *end;
+    }
     let step = (px(size, dpi) as f32 * 0.6).round() as i32;
     let mut x = r.x + if centered { (r.w - width) / 2 } else { 0 };
     let clip = RECT {
@@ -253,8 +259,11 @@ unsafe fn text_impl(
     };
     SetBkMode(s.dc, TRANSPARENT as i32);
     SetTextColor(s.dc, colorref(color));
-    for ((latin, chars), metric) in runs.iter().zip(metrics) {
-        SelectObject(s.dc, fonts[usize::from(*latin)]);
+    let mut start = 0;
+    for (latin, end, metric) in runs {
+        let chars = &chars[start..end];
+        start = end;
+        SelectObject(s.dc, fonts[usize::from(latin)]);
         let dx = if mono { (step - metric.cx) / 2 } else { 0 };
         ExtTextOutW(
             s.dc,
@@ -268,9 +277,13 @@ unsafe fn text_impl(
         );
         x += if mono { step } else { metric.cx };
     }
-    SelectObject(s.dc, old);
+    if !old.is_null() {
+        SelectObject(s.dc, old);
+    }
     for f in fonts {
-        DeleteObject(f);
+        if !f.is_null() {
+            DeleteObject(f);
+        }
     }
     // GDI clears the DIB alpha byte. Text slots are entirely inside the opaque surface.
     GdiFlush();
@@ -279,7 +292,6 @@ unsafe fn text_impl(
             *s.bits.add(((y * s.w + x) * 4 + 3) as usize) = 255;
         }
     }
-    width
 }
 
 pub unsafe fn toggle(s: &Surface, r: Area, position: f32, hover: bool, dpi: u32) {

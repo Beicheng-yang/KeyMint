@@ -83,10 +83,6 @@ struct Layout {
     btn_copy_translation: Area,
 }
 
-fn contains(a: Area, p: (i32, i32)) -> bool {
-    p.0 >= a.x && p.0 < a.x + a.w && p.1 >= a.y && p.1 < a.y + a.h
-}
-
 impl Layout {
     fn new(w: i32, h: i32, dpi: u32, ratio: f64) -> Self {
         let u = |n| px(n, dpi);
@@ -265,7 +261,7 @@ impl Layout {
     }
 
     fn target(&self, p: (i32, i32), tab: LeftTab) -> Option<Target> {
-        if contains(self.divider, p) {
+        if self.divider.contains(p) {
             return Some(Target::Split);
         }
         if tab == LeftTab::Image {
@@ -274,14 +270,14 @@ impl Layout {
                 .iter()
                 .zip([Target::Minus, Target::Reset, Target::Plus, Target::Fit])
             {
-                if contains(*area, p) {
+                if area.contains(p) {
                     return Some(target);
                 }
             }
-            if contains(self.left_body, p) && contains(self.zoom_bar, p) {
+            if self.left_body.contains(p) && self.zoom_bar.contains(p) {
                 return None;
             }
-            if contains(self.left_body, p) {
+            if self.left_body.contains(p) {
                 return Some(Target::Canvas);
             }
         }
@@ -311,8 +307,7 @@ fn to_edit_text(text: &str) -> String {
 }
 
 fn parse_source_lines(raw: &str) -> Vec<String> {
-    normalize_newlines(raw)
-        .lines()
+    raw.split(['\r', '\n'])
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
@@ -377,7 +372,7 @@ mod win {
         },
         tools::{
             clipboard::monitor::{poll_copy, CopyReply},
-            ocr::{copy_selection::CopyState, output::OcrError, preview::Preview, EngineUse, PendingOcr},
+            ocr::{copy_selection::CopyState, output::OcrError, preview::Preview, EngineUse, OcrReply, PendingOcr},
             translate::{self, Cancel},
         },
         ui::{
@@ -388,7 +383,7 @@ mod win {
     use std::{
         cell::RefCell,
         sync::mpsc,
-        time::{Duration, Instant},
+        time::Instant,
     };
     use windows_sys::Win32::{
         Graphics::Dwm::{DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY},
@@ -436,7 +431,6 @@ mod win {
     enum JobMessage {
         OcrDone {
             request_id: u64,
-            png: Vec<u8>,
             result: std::result::Result<Vec<String>, String>,
         },
         TranslationDone {
@@ -445,10 +439,15 @@ mod win {
         },
     }
 
+    enum JobReceiver {
+        Worker(mpsc::Receiver<JobMessage>),
+        LiveOcr(PendingOcr),
+    }
+
     struct ActiveJob {
         request_id: u64,
         cancel: Cancel,
-        rx: mpsc::Receiver<JobMessage>,
+        rx: JobReceiver,
     }
 
     impl Drop for ActiveJob {
@@ -495,6 +494,15 @@ mod win {
             self.job = None;
         }
 
+        fn begin_job(&mut self, phase: Phase, label: String) -> u64 {
+            self.cancel_job();
+            self.phase = phase;
+            self.error_text.clear();
+            self.engine_text = label;
+            self.loading_tick = 0;
+            self.request_id
+        }
+
         fn is_copying(&self) -> bool {
             self.copy.writing().is_some()
         }
@@ -515,36 +523,17 @@ mod win {
         }
     }
 
-    unsafe fn client(hwnd: HWND) -> (i32, i32) {
-        let mut r: RECT = zeroed();
-        GetClientRect(hwnd, &mut r);
-        (r.right, r.bottom)
-    }
-
     unsafe fn state(hwnd: HWND) -> *mut RefCell<View> {
         GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut _
     }
 
     unsafe fn layout_of(hwnd: HWND, view: &View) -> Layout {
-        let (w, h) = client(hwnd);
+        let (w, h) = shell::client_size(hwnd);
         Layout::new(w, h, view.dpi, view.ratio)
     }
 
     unsafe fn read_control_text(hwnd: HWND, id: i32) -> String {
-        let control = GetDlgItem(hwnd, id);
-        if control.is_null() {
-            return String::new();
-        }
-        let len = GetWindowTextLengthW(control);
-        if len <= 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u16; len as usize + 1];
-        let copied = GetWindowTextW(control, buf.as_mut_ptr(), len + 1);
-        if copied <= 0 {
-            return String::new();
-        }
-        String::from_utf16_lossy(&buf[..copied as usize])
+        crate::ui::form::window_text(GetDlgItem(hwnd, id))
     }
 
     unsafe fn write_control_text(hwnd: HWND, id: i32, text: &str) {
@@ -580,7 +569,7 @@ mod win {
                 layout_of(hwnd, &v),
                 v.tab,
                 v.phase,
-                !parse_source_lines(&v.source_text).is_empty(),
+                !v.source_text.trim().is_empty(),
                 !v.translated_text.trim().is_empty(),
             )
         };
@@ -700,15 +689,7 @@ mod win {
         let cancel = Cancel::default();
         let worker_cancel = cancel.clone();
         let (tx, rx) = mpsc::channel();
-        let request_id = {
-            let mut v = cell.borrow_mut();
-            v.cancel_job();
-            v.phase = Phase::Translating;
-            v.error_text.clear();
-            v.engine_text = configured_label;
-            v.loading_tick = 0;
-            v.request_id
-        };
+        let request_id = cell.borrow_mut().begin_job(Phase::Translating, configured_label);
         match std::thread::Builder::new()
             .name("keymint-translate-win".into())
             .spawn(move || {
@@ -716,7 +697,11 @@ mod win {
                 let _ = tx.send(JobMessage::TranslationDone { request_id, result });
             }) {
             Ok(_) => {
-                cell.borrow_mut().job = Some(ActiveJob { request_id, cancel, rx });
+                cell.borrow_mut().job = Some(ActiveJob {
+                    request_id,
+                    cancel,
+                    rx: JobReceiver::Worker(rx),
+                });
                 if SetTimer(hwnd, POLL_TIMER, 50, None) == 0 {
                     let mut v = cell.borrow_mut();
                     v.cancel_job();
@@ -737,6 +722,16 @@ mod win {
         update_layout_and_visibility(hwnd, cell);
     }
 
+    unsafe fn start_error(hwnd: HWND, cell: &RefCell<View>, label: String, error: String) {
+        let mut v = cell.borrow_mut();
+        v.phase = Phase::Error;
+        v.error_text = error;
+        v.engine_text = label;
+        drop(v);
+        write_control_text(hwnd, ID_RIGHT_EDIT, &cell.borrow().error_text);
+        update_layout_and_visibility(hwnd, cell);
+    }
+
     unsafe fn start_translate_from_left(hwnd: HWND, cell: &RefCell<View>) {
         let raw = read_control_text(hwnd, ID_LEFT_EDIT);
         let lines = parse_source_lines(&raw);
@@ -748,75 +743,54 @@ mod win {
         match config {
             Ok(config) => spawn_translate(hwnd, cell, lines, config, label),
             Err(error) => {
-                let mut v = cell.borrow_mut();
-                v.cancel_job();
-                v.phase = Phase::Error;
-                v.error_text = error;
-                v.engine_text = label;
-                drop(v);
-                write_control_text(hwnd, ID_RIGHT_EDIT, &cell.borrow().error_text);
-                update_layout_and_visibility(hwnd, cell);
+                cell.borrow_mut().cancel_job();
+                start_error(hwnd, cell, label, error);
             }
+        }
+    }
+
+    fn ocr_lines(reply: OcrReply) -> Result<Vec<String>> {
+        match reply {
+            Ok(output) if output.lines.is_empty() => Ok(parse_source_lines(&output.full_text)),
+            Ok(output) => Ok(output.lines.into_iter().map(|line| line.text).collect()),
+            Err(OcrError::NoText) => Ok(Vec::new()),
+            Err(OcrError::Engine(err)) => Err(err),
+        }
+    }
+
+    unsafe fn translate_recognized(hwnd: HWND, cell: &RefCell<View>, lines: Vec<String>) {
+        let (config, label) = load_config_label();
+        match config {
+            Ok(config) => spawn_translate(hwnd, cell, lines, config, label),
+            Err(error) => start_error(hwnd, cell, label, error),
         }
     }
 
     unsafe fn spawn_ocr_then_translate(hwnd: HWND, cell: &RefCell<View>, png: Vec<u8>) {
         let (config, label) = load_config_label();
-        if let Err(error) = config {
-            let mut v = cell.borrow_mut();
-            v.phase = Phase::Error;
-            v.error_text = error;
-            v.engine_text = label;
-            drop(v);
-            write_control_text(hwnd, ID_RIGHT_EDIT, &cell.borrow().error_text);
-            update_layout_and_visibility(hwnd, cell);
-            return;
-        }
-        let mut engine = match EngineUse::begin() {
+        let mut engine = match config.and_then(|_| EngineUse::begin()) {
             Ok(engine) => engine,
             Err(error) => {
-                let mut v = cell.borrow_mut();
-                v.phase = Phase::Error;
-                v.error_text = error;
-                v.engine_text = label;
-                drop(v);
-                write_control_text(hwnd, ID_RIGHT_EDIT, &cell.borrow().error_text);
-                update_layout_and_visibility(hwnd, cell);
+                start_error(hwnd, cell, label, error);
                 return;
             }
         };
         let cancel = Cancel::default();
         let (tx, rx) = mpsc::channel();
-        let request_id = {
-            let mut v = cell.borrow_mut();
-            v.cancel_job();
-            v.phase = Phase::Ocr;
-            v.error_text.clear();
-            v.engine_text = label;
-            v.loading_tick = 0;
-            v.request_id
-        };
+        let request_id = cell.borrow_mut().begin_job(Phase::Ocr, label);
         match std::thread::Builder::new()
             .name("keymint-translate-ocr".into())
             .spawn(move || {
-                let reply = engine.recognize(png.clone(), false);
+                let reply = engine.recognize(&png, false);
                 drop(engine);
-                let result = match reply {
-                    Ok(output) => {
-                        let lines = if !output.lines.is_empty() {
-                            output.lines.into_iter().map(|line| line.text).collect()
-                        } else {
-                            parse_source_lines(&output.full_text)
-                        };
-                        Ok(lines)
-                    }
-                    Err(OcrError::NoText) => Ok(Vec::new()),
-                    Err(OcrError::Engine(err)) => Err(err),
-                };
-                let _ = tx.send(JobMessage::OcrDone { request_id, png, result });
+                let _ = tx.send(JobMessage::OcrDone { request_id, result: ocr_lines(reply) });
             }) {
             Ok(_) => {
-                cell.borrow_mut().job = Some(ActiveJob { request_id, cancel, rx });
+                cell.borrow_mut().job = Some(ActiveJob {
+                    request_id,
+                    cancel,
+                    rx: JobReceiver::Worker(rx),
+                });
                 let _ = SetTimer(hwnd, POLL_TIMER, 50, None);
             }
             Err(error) => {
@@ -830,119 +804,47 @@ mod win {
         update_layout_and_visibility(hwnd, cell);
     }
 
-    unsafe fn attach_pending_ocr(
-        hwnd: HWND,
-        cell: &RefCell<View>,
-        ocr_rx: mpsc::Receiver<PendingOcr>,
-    ) {
-        let (_, label) = load_config_label();
-        let cancel = Cancel::default();
-        let worker_cancel = cancel.clone();
-        let (tx, rx) = mpsc::channel();
-        let request_id = {
-            let mut v = cell.borrow_mut();
-            v.cancel_job();
-            v.phase = Phase::Ocr;
-            v.error_text.clear();
-            v.engine_text = label;
-            v.loading_tick = 0;
-            v.request_id
-        };
-        match std::thread::Builder::new()
-            .name("keymint-translate-ocr-wait".into())
-            .spawn(move || {
-                loop {
-                    if worker_cancel.check().is_err() {
-                        return;
-                    }
-                    match ocr_rx.recv_timeout(Duration::from_millis(80)) {
-                        Ok((_session, _rev, png, reply)) => {
-                            let result = match reply {
-                                Ok(output) => {
-                                    let lines = if !output.lines.is_empty() {
-                                        output.lines.into_iter().map(|line| line.text).collect()
-                                    } else {
-                                        parse_source_lines(&output.full_text)
-                                    };
-                                    Ok(lines)
-                                }
-                                Err(OcrError::NoText) => Ok(Vec::new()),
-                                Err(OcrError::Engine(err)) => Err(err),
-                            };
-                            let _ = tx.send(JobMessage::OcrDone { request_id, png, result });
-                            return;
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            let _ = tx.send(JobMessage::OcrDone {
-                                request_id,
-                                png: Vec::new(),
-                                result: Err("识字任务已意外结束。".into()),
-                            });
-                            return;
-                        }
-                    }
-                }
-            }) {
-            Ok(_) => {
-                cell.borrow_mut().job = Some(ActiveJob { request_id, cancel, rx });
-                let _ = SetTimer(hwnd, POLL_TIMER, 50, None);
-            }
-            Err(error) => {
-                let mut v = cell.borrow_mut();
-                v.phase = Phase::Error;
-                v.error_text = format!("无法等待识字任务：{error}");
-                drop(v);
-                write_control_text(hwnd, ID_RIGHT_EDIT, &cell.borrow().error_text);
-            }
-        }
-        update_layout_and_visibility(hwnd, cell);
-    }
-
     unsafe fn poll_job(hwnd: HWND, cell: &RefCell<View>) {
-        let message = {
-            let v = cell.borrow();
-            let Some(job) = &v.job else {
-                return;
-            };
-            match job.rx.try_recv() {
-                Ok(msg) => Some(msg),
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => Some(JobMessage::TranslationDone {
-                    request_id: job.request_id,
-                    result: Err("后台任务已意外退出。".into()),
-                }),
+        let msg = {
+            let mut v = cell.borrow_mut();
+            let Some(job) = &v.job else { return };
+            let request_id = job.request_id;
+            match &job.rx {
+                JobReceiver::Worker(rx) => match rx.try_recv() {
+                    Ok(msg) => msg,
+                    Err(mpsc::TryRecvError::Empty) => return,
+                    Err(mpsc::TryRecvError::Disconnected) => JobMessage::TranslationDone {
+                        request_id,
+                        result: Err("后台任务已意外退出。".into()),
+                    },
+                },
+                // 直接接管原地识字通道，关闭窗口时随 job 一起释放。
+                JobReceiver::LiveOcr(pending) => {
+                    let result = match pending.rx.try_recv() {
+                        Ok(reply) => {
+                            if v.preview.is_none() {
+                                v.preview = Preview::from_png(&pending.png).ok();
+                            }
+                            ocr_lines(reply)
+                        }
+                        Err(mpsc::TryRecvError::Empty) => return,
+                        Err(mpsc::TryRecvError::Disconnected) => Err("识字任务已意外结束。".into()),
+                    };
+                    JobMessage::OcrDone { request_id, result }
+                }
             }
         };
-        let Some(msg) = message else { return };
         KillTimer(hwnd, POLL_TIMER);
         let expected = cell.borrow().request_id;
         match msg {
-            JobMessage::OcrDone { request_id, png, result } if request_id == expected => {
+            JobMessage::OcrDone { request_id, result } if request_id == expected => {
                 cell.borrow_mut().job = None;
-                if cell.borrow().preview.is_none() && !png.is_empty() {
-                    if let Ok(preview) = Preview::from_png(&png) {
-                        cell.borrow_mut().preview = Some(preview);
-                    }
-                }
                 match result {
                     Ok(lines) => {
                         let source_text = lines.join("\n");
                         cell.borrow_mut().source_text = source_text.clone();
                         write_control_text(hwnd, ID_LEFT_EDIT, &source_text);
-                        let (config, label) = load_config_label();
-                        match config {
-                            Ok(config) => spawn_translate(hwnd, cell, lines, config, label),
-                            Err(error) => {
-                                let mut v = cell.borrow_mut();
-                                v.phase = Phase::Error;
-                                v.error_text = error;
-                                v.engine_text = label;
-                                drop(v);
-                                write_control_text(hwnd, ID_RIGHT_EDIT, &cell.borrow().error_text);
-                                update_layout_and_visibility(hwnd, cell);
-                            }
-                        }
+                        translate_recognized(hwnd, cell, lines);
                     }
                     Err(error) => {
                         let mut v = cell.borrow_mut();
@@ -985,7 +887,7 @@ mod win {
     }
 
     unsafe fn paint(hwnd: HWND, v: &mut View, dc: HDC) -> Result<()> {
-        let (w, h) = client(hwnd);
+        let (w, h) = shell::client_size(hwnd);
         if w <= 0 || h <= 0 {
             return Ok(());
         }
@@ -1416,11 +1318,10 @@ mod win {
         if cell.borrow().is_copying() {
             return Ok(());
         }
-        let source = read_control_text(hwnd, ID_LEFT_EDIT);
         let translated = read_control_text(hwnd, ID_RIGHT_EDIT);
         let text = match kind {
-            CopyKind::Translation => normalize_newlines(&translated),
-            CopyKind::Bilingual => format_bilingual(&source, &translated),
+            CopyKind::Translation => translated,
+            CopyKind::Bilingual => format_bilingual(&read_control_text(hwnd, ID_LEFT_EDIT), &translated),
         };
         if text.is_empty() {
             return Ok(());
@@ -1528,13 +1429,6 @@ mod win {
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, previous);
         Ok(hwnd)
-    }
-
-    unsafe fn work_area(hwnd: HWND) -> RECT {
-        let mut info: MONITORINFO = zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
-        info.rcWork
     }
 
     unsafe fn initialize(hwnd: HWND, cell: &RefCell<View>, monitor: HMONITOR) -> Result<()> {
@@ -1720,7 +1614,7 @@ mod win {
                 let dpi = cell.borrow().dpi;
                 let inset = px(5, dpi) * 2;
                 let info = &mut *(l as *mut MINMAXINFO);
-                let work = work_area(hwnd);
+                let work = shell::work_area(hwnd);
                 info.ptMinTrackSize = POINT {
                     x: px(MIN_WIDTH, dpi) - inset,
                     y: px(MIN_HEIGHT, dpi) - inset,
@@ -1737,7 +1631,7 @@ mod win {
                 ScreenToClient(hwnd, &mut p);
                 let v = cell.borrow();
                 let lay = layout_of(hwnd, &v);
-                let (width, height) = client(hwnd);
+                let (width, height) = shell::client_size(hwnd);
                 let edge = px(6, v.dpi);
                 let corner = px(10, v.dpi);
                 match (p.x, p.y) {
@@ -1790,7 +1684,7 @@ mod win {
                 if let Some((target, last)) = view.drag {
                     match target {
                         Target::Split => {
-                            let (width, _) = client(hwnd);
+                            let (width, _) = shell::client_size(hwnd);
                             let pad_x = px(OUTER_PAD, view.dpi);
                             let gap = px(COL_GAP, view.dpi);
                             let avail = (width - 2 * pad_x - gap).max(1);
@@ -2028,7 +1922,7 @@ mod win {
                 }
                 ID_LEFT_EDIT if (w >> 16) as u32 == EN_CHANGE => {
                     let raw = read_control_text(hwnd, ID_LEFT_EDIT);
-                    let has_source = !parse_source_lines(&raw).is_empty();
+                    let has_source = !raw.trim().is_empty();
                     let (loading, header) = {
                         let mut v = cell.borrow_mut();
                         v.source_text = normalize_newlines(&raw);
@@ -2050,7 +1944,7 @@ mod win {
                 ID_RIGHT_EDIT if (w >> 16) as u32 == EN_CHANGE && cell.borrow().phase == Phase::Ready => {
                     let raw = read_control_text(hwnd, ID_RIGHT_EDIT);
                     let has_translation = !raw.trim().is_empty();
-                    let has_source = !parse_source_lines(&cell.borrow().source_text).is_empty();
+                    let has_source = !cell.borrow().source_text.trim().is_empty();
                     cell.borrow_mut().translated_text = normalize_newlines(&raw);
                     EnableWindow(GetDlgItem(hwnd, ID_BTN_COPY_TRANSLATION), i32::from(has_translation));
                     EnableWindow(
@@ -2154,30 +2048,17 @@ mod win {
     /// 复用原地识字结果打开两栏翻译窗口（不重复运行 OCR）。
     pub(crate) unsafe fn open_text(
         monitor: HMONITOR,
-        png: Vec<u8>,
+        png: &[u8],
         source_lines: Vec<String>,
     ) -> Result<()> {
         let preview = if png.is_empty() {
             None
         } else {
-            Some(Preview::from_png(&png)?)
+            Some(Preview::from_png(png)?)
         };
         let source_text = source_lines.join("\n");
         let (hwnd, raw) = create_window(monitor, preview, source_text)?;
-        let cell = &*raw;
-        let (config, label) = load_config_label();
-        match config {
-            Ok(config) => spawn_translate(hwnd, cell, source_lines, config, label),
-            Err(error) => {
-                let mut v = cell.borrow_mut();
-                v.phase = Phase::Error;
-                v.error_text = error;
-                v.engine_text = label;
-                drop(v);
-                write_control_text(hwnd, ID_RIGHT_EDIT, &cell.borrow().error_text);
-                update_layout_and_visibility(hwnd, cell);
-            }
-        }
+        translate_recognized(hwnd, &*raw, source_lines);
         Ok(())
     }
 
@@ -2192,26 +2073,28 @@ mod win {
     /// 接管已在途的 Live Text OCR 任务，避免重复识字。
     pub(crate) unsafe fn open_pending_ocr(
         monitor: HMONITOR,
-        png: Vec<u8>,
-        ocr_rx: mpsc::Receiver<PendingOcr>,
+        pending: PendingOcr,
     ) -> Result<()> {
-        let preview = if png.is_empty() {
-            None
-        } else {
-            Preview::from_png(&png).ok()
-        };
+        let preview = Preview::from_png(&pending.png).ok();
         let (hwnd, raw) = create_window(monitor, preview, String::new())?;
-        attach_pending_ocr(hwnd, &*raw, ocr_rx);
+        let cell = &*raw;
+        let (_, label) = load_config_label();
+        {
+            let mut v = cell.borrow_mut();
+            let request_id = v.begin_job(Phase::Ocr, label);
+            v.job = Some(ActiveJob {
+                request_id,
+                cancel: Cancel::default(),
+                rx: JobReceiver::LiveOcr(pending),
+            });
+        }
+        SetTimer(hwnd, POLL_TIMER, 50, None);
+        update_layout_and_visibility(hwnd, cell);
         Ok(())
     }
 
     pub(crate) unsafe fn handle_message(msg: &MSG) -> bool {
-        if msg.hwnd.is_null() {
-            return false;
-        }
-        let root = GetAncestor(msg.hwnd, GA_ROOT);
-        let active = WINDOWS.with(|windows| windows.borrow().contains(&root));
-        active && IsDialogMessageW(root, msg) != 0
+        WINDOWS.with(|windows| shell::dialog_message(windows, msg))
     }
 
     pub(crate) unsafe fn busy() -> bool {
@@ -2223,12 +2106,7 @@ mod win {
     }
 
     pub(crate) unsafe fn close_all() {
-        let windows = WINDOWS.with(|windows| windows.borrow().clone());
-        for window in windows {
-            if IsWindow(window) != 0 {
-                DestroyWindow(window);
-            }
-        }
+        WINDOWS.with(|windows| shell::close_dialogs(windows));
     }
 }
 
@@ -2249,6 +2127,12 @@ mod tests {
             for (w, h) in [(MIN_WIDTH, MIN_HEIGHT), (DEFAULT_WIDTH, DEFAULT_HEIGHT), (1280, 760)] {
                 let (w, h) = (px(w, dpi), px(h, dpi));
                 let l = Layout::new(w, h, dpi, 0.5);
+                assert!(!overlaps(l.title, l.pin));
+                assert!(!overlaps(l.pin, l.close_top));
+                assert!(!overlaps(l.left_header, l.left_body));
+                assert!(!overlaps(l.right_header, l.right_body));
+                assert!(!overlaps(l.tab_group, l.left_hint));
+                assert!(!overlaps(l.right_title, l.right_hint));
                 assert!(!overlaps(l.left_card, l.right_card));
                 assert!(l.left_card.w >= px(MIN_COL, dpi));
                 assert!(l.right_card.w >= px(MIN_COL, dpi));
@@ -2284,6 +2168,14 @@ mod tests {
         assert_eq!(l.target(body_center, LeftTab::Image), Some(Target::Canvas));
         let minus = (l.zoom[0].x + l.zoom[0].w / 2, l.zoom[0].y + l.zoom[0].h / 2);
         assert_eq!(l.target(minus, LeftTab::Image), Some(Target::Minus));
+    }
+
+    #[test]
+    fn translation_status_and_retry_follow_loading_phase() {
+        assert!(Phase::Ocr.is_loading() && Phase::Translating.is_loading());
+        assert!(!Phase::Ready.is_loading() && !Phase::Error.is_loading());
+        assert_eq!(result_hint(Phase::Translating), "正在翻译…");
+        assert_eq!(result_hint(Phase::Error), "翻译失败");
     }
 
     #[test]

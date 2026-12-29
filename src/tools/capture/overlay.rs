@@ -1,13 +1,13 @@
 use super::{
     lens::{footprint, LensCache, LensLayout},
-    live_text::{self, intersect_area, LiveTextSession, LiveTextState, TextSelection},
+    live_text::{self, LiveTextSession, LiveTextState, TextSelection},
     save_name::{default_filename, CaptureKind},
     shortcuts::{self, Shortcut},
     *,
 };
 use crate::tools::{clipboard::monitor::{self, CopyReply}, translate};
 use std::{
-    sync::mpsc,
+    sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
@@ -84,8 +84,6 @@ pub(super) const COPY_TIMER: usize = 101;
 const NOTICE_TIMER: usize = 102;
 const OCR_ANIM_TIMER: usize = 103;
 const OCR_DONE: u32 = WM_APP + 101;
-
-type OcrThreadReply = ocr::PendingOcr;
 
 enum PendingCopy {
     Image(CopyReply),
@@ -267,6 +265,8 @@ pub(super) struct Overlay {
     pub(super) lens_layout: LensLayout,
     lens_backing: Surface,
     lens_cache: LensCache,
+    pub(super) lens_pens: [HPEN; 2],
+    pub(super) toolbar_cache: Option<toolbar::CachedLayout>,
     pub(super) font: HFONT,
     measure_dc: HDC,
     measure_font: HFONT,
@@ -290,8 +290,7 @@ pub(super) struct Overlay {
     pub(super) live_text: LiveTextState,
     ocr_session: u64,
     selection_revision: u64,
-    ocr_rx: Option<mpsc::Receiver<OcrThreadReply>>,
-    ocr_loading_png: Option<Vec<u8>>,
+    pending_ocr: Option<(u64, u64, ocr::PendingOcr)>,
     notice: Option<(String, Option<Instant>)>,
     loading_tick: u8,
     cursors: Cursors,
@@ -308,6 +307,9 @@ impl Drop for Overlay {
             }
             if !self.measure_font.is_null() {
                 DeleteObject(self.measure_font);
+            }
+            for pen in self.lens_pens {
+                DeleteObject(pen);
             }
             DeleteObject(self.font);
         }
@@ -388,16 +390,13 @@ impl Overlay {
         };
         let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
         if let Some(session) = self.live_text.session() {
-            let png = session.png.clone();
-            let source_lines = session.source_lines();
-            translate::open_text(monitor, png, source_lines)?;
+            translate::open_text(monitor, &session.png, session.source_lines())?;
             return Ok(true);
         }
         if self.live_text.is_loading() {
-            if let Some(rx) = self.ocr_rx.take() {
-                let png = self.ocr_loading_png.take().unwrap_or_default();
+            if let Some((_, _, pending)) = self.pending_ocr.take() {
                 self.live_text = LiveTextState::Idle;
-                translate::open_pending_ocr(monitor, png, rx)?;
+                translate::open_pending_ocr(monitor, pending)?;
                 return Ok(true);
             }
         }
@@ -423,17 +422,16 @@ impl Overlay {
         true
     }
 
-    fn notice_text(&self) -> Option<String> {
+    fn notice_text(&self) -> Option<&str> {
         if self.live_text.is_loading() {
-            let dots = match self.loading_tick % 4 {
-                0 => "",
-                1 => ".",
-                2 => "..",
-                _ => "...",
-            };
-            return Some(format!("正在识别文字{dots}"));
+            return Some(match self.loading_tick % 4 {
+                0 => "正在识别文字",
+                1 => "正在识别文字.",
+                2 => "正在识别文字..",
+                _ => "正在识别文字...",
+            });
         }
-        self.notice.as_ref().map(|(text, _)| text.clone())
+        self.notice.as_ref().map(|(text, _)| text.as_str())
     }
 
     unsafe fn notice_rect(&self, a: Area, text: &str) -> Area {
@@ -464,15 +462,15 @@ impl Overlay {
         let Some(text) = self.notice_text() else {
             return;
         };
-        let pill = self.notice_rect(a, &text);
+        let pill = self.notice_rect(a, text);
         self.frame.card(pill, pill.h / 2);
-        label(dc, pill, &text, INK);
+        label(dc, pill, text, INK);
     }
 
     unsafe fn show_notice(&mut self, hwnd: HWND, text: impl Into<String>, duration_ms: Option<u32>) {
         if let Some(a) = self.selection {
             if let Some(old) = self.notice_text() {
-                self.invalidate_area(hwnd, live_text::expand_shadow(self.notice_rect(a, &old), self.u(10)));
+                self.invalidate_area(hwnd, live_text::expand_shadow(self.notice_rect(a, old), self.u(10)));
             }
         }
         let deadline = duration_ms.map(|ms| Instant::now() + Duration::from_millis(u64::from(ms)));
@@ -484,7 +482,7 @@ impl Overlay {
         }
         if let Some(a) = self.selection {
             if let Some(next) = self.notice_text() {
-                self.invalidate_area(hwnd, live_text::expand_shadow(self.notice_rect(a, &next), self.u(10)));
+                self.invalidate_area(hwnd, live_text::expand_shadow(self.notice_rect(a, next), self.u(10)));
             }
         }
     }
@@ -492,18 +490,15 @@ impl Overlay {
     unsafe fn clear_notice(&mut self, hwnd: HWND) {
         KillTimer(hwnd, NOTICE_TIMER);
         if let (Some(a), Some(old)) = (self.selection, self.notice_text()) {
-            self.notice = None;
-            self.invalidate_area(hwnd, live_text::expand_shadow(self.notice_rect(a, &old), self.u(10)));
-        } else {
-            self.notice = None;
+            self.invalidate_area(hwnd, live_text::expand_shadow(self.notice_rect(a, old), self.u(10)));
         }
+        self.notice = None;
     }
 
     unsafe fn exit_live_text(&mut self, hwnd: HWND) {
         KillTimer(hwnd, OCR_ANIM_TIMER);
         self.ocr_session = self.ocr_session.wrapping_add(1);
-        self.ocr_rx = None;
-        self.ocr_loading_png = None;
+        self.pending_ocr = None;
         self.live_text = LiveTextState::Idle;
         self.loading_tick = 0;
         if self.notice.as_ref().is_some_and(|(_, deadline)| deadline.is_none()) {
@@ -549,13 +544,16 @@ impl Overlay {
         let session = self.ocr_session;
         let revision = self.selection_revision;
         let (tx, rx) = mpsc::channel();
+        let pending = ocr::PendingOcr { png: Arc::new(png), rx };
+        let png = Arc::clone(&pending.png);
         let target_hwnd = hwnd as usize;
         if let Err(err) = std::thread::Builder::new()
             .name("keymint-live-ocr".into())
             .spawn(move || {
-                let reply = engine.recognize(png.clone(), false);
+                let reply = engine.recognize(&png, false);
+                drop(png);
                 drop(engine);
-                let _ = tx.send((session, revision, png, reply));
+                let _ = tx.send(reply);
                 PostMessageW(target_hwnd as HWND, OCR_DONE, 0, 0);
             })
         {
@@ -564,12 +562,7 @@ impl Overlay {
         }
         self.notice = None;
         KillTimer(hwnd, NOTICE_TIMER);
-        self.ocr_rx = Some(rx);
-        self.ocr_loading_png = None;
-        let mut preview_png = Vec::new();
-        if write_png(&mut preview_png, &self.original, a).is_ok() {
-            self.ocr_loading_png = Some(preview_png);
-        }
+        self.pending_ocr = Some((session, revision, pending));
         self.live_text = LiveTextState::Loading { session, revision };
         self.loading_tick = 0;
         SetTimer(hwnd, OCR_ANIM_TIMER, 220, None);
@@ -577,23 +570,16 @@ impl Overlay {
     }
 
     unsafe fn handle_ocr_done(&mut self, hwnd: HWND) {
-        let Some(rx) = self.ocr_rx.as_ref() else {
+        let Some((_, _, pending)) = &self.pending_ocr else {
             return;
         };
-        let Ok((session, revision, png, reply)) = rx.try_recv() else {
+        let Ok(reply) = pending.rx.try_recv() else {
             return;
         };
-        self.ocr_rx = None;
-        self.ocr_loading_png = None;
+        let (session, revision, pending) = self.pending_ocr.take().unwrap();
         let still_valid = session == self.ocr_session
             && revision == self.selection_revision
-            && matches!(
-                self.live_text,
-                LiveTextState::Loading {
-                    session: s,
-                    revision: r
-                } if s == session && r == revision
-            );
+            && self.live_text.matches_job(session, revision);
         if !still_valid {
             return;
         }
@@ -607,7 +593,7 @@ impl Overlay {
                 match LiveTextSession::new(
                     sel,
                     output,
-                    png,
+                    Arc::unwrap_or_clone(pending.png),
                     &self.original,
                     self.measure_dc,
                 ) {
@@ -660,15 +646,14 @@ impl Overlay {
         let bounds = footprint(card, self.frame.w, self.frame.h);
         if let Some(regions) = self.lens_cache.damage(bounds, changed) {
             for a in regions {
-                let rect = RECT { left: a.x, top: a.y, right: a.x + a.w, bottom: a.y + a.h };
-                InvalidateRect(hwnd, &rect, 0);
+                self.invalidate_area(hwnd, a);
             }
         } else {
             self.invalidate_all(hwnd);
         }
     }
 
-    unsafe fn paint_background(&self) {
+    unsafe fn paint_background(&mut self) {
         let dc = self.frame.dc;
         BitBlt(dc, 0, 0, self.frame.w, self.frame.h, self.shade.dc, 0, 0, SRCCOPY);
         if let Some(a) = self.selection.or(self.hover) {
@@ -731,20 +716,20 @@ impl Overlay {
         };
         let fast_live = if let LiveTextState::Ready(session) = &self.live_text {
             let inside = clip.w > 0 && clip.h > 0
-                && intersect_area(clip, session.selection) == Some(clip);
+                && clip.intersect(session.selection) == Some(clip);
             if inside {
                 session.paint_into(&self.frame, clip);
                 // 若局部脏矩形触及选区边缘或手柄，补画边框保证不撕裂。
                 let inner = mica::inset(session.selection, self.u(9));
-                if inner.w <= 0 || inner.h <= 0 || intersect_area(clip, inner) != Some(clip) {
+                if inner.w <= 0 || inner.h <= 0 || clip.intersect(inner) != Some(clip) {
                     selection::draw(self, session.selection);
                 }
                 if let Some(text) = self.notice_text() {
                     let pill = live_text::expand_shadow(
-                        self.notice_rect(session.selection, &text),
+                        self.notice_rect(session.selection, text),
                         self.u(10),
                     );
-                    if intersect_area(clip, pill).is_some() {
+                    if clip.intersect(pill).is_some() {
                         self.draw_notice(dc, session.selection);
                     }
                 }
@@ -977,6 +962,11 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
         lens_layout,
         lens_backing,
         lens_cache: LensCache::default(),
+        lens_pens: [
+            CreatePen(PS_SOLID, 1, mica::SECONDARY),
+            CreatePen(PS_SOLID, (2.0 * scale).round() as i32, TEAL),
+        ],
+        toolbar_cache: None,
         font,
         monitor: monitor_at(cursor, x, y, w, h),
         scale,
@@ -1004,8 +994,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
         live_text: LiveTextState::Idle,
         ocr_session: 0,
         selection_revision: 0,
-        ocr_rx: None,
-        ocr_loading_png: None,
+        pending_ocr: None,
         notice: None,
         loading_tick: 0,
         current_cursor: null_mut(),
@@ -1014,6 +1003,10 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
         measure_font,
         old_measure_font,
     };
+    if ui.lens_pens.iter().any(|pen| pen.is_null()) {
+        DestroyWindow(hwnd);
+        return Err("无法创建放大镜画笔。".into());
+    }
     ime.disable(hwnd);
     ShowWindow(hwnd, SW_SHOW);
     activate(hwnd);
@@ -1067,14 +1060,14 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                             if let Some(old) = ui.notice_text() {
                                 ui.invalidate_area(
                                     hwnd,
-                                    live_text::expand_shadow(ui.notice_rect(a, &old), ui.u(10)),
+                                    live_text::expand_shadow(ui.notice_rect(a, old), ui.u(10)),
                                 );
                             }
                             ui.loading_tick = ui.loading_tick.wrapping_add(1);
                             if let Some(next) = ui.notice_text() {
                                 ui.invalidate_area(
                                     hwnd,
-                                    live_text::expand_shadow(ui.notice_rect(a, &next), ui.u(10)),
+                                    live_text::expand_shadow(ui.notice_rect(a, next), ui.u(10)),
                                 );
                             }
                         }
@@ -1193,7 +1186,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                             if let Some(line_idx) = session.hit_line(p) {
                                 let pos = live_text::TextPos {
                                     line: line_idx,
-                                    char_idx: session.display_lines()[line_idx].char_index_at_x(p.0),
+                                    char_idx: session.lines[line_idx].char_index_at_x(p.0),
                                 };
                                 session.selection_range = Some(TextSelection {
                                     anchor: pos,
@@ -1309,23 +1302,11 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                 }
             }
             WM_MOUSEMOVE | WM_LBUTTONUP => {
-                if ui.live_text.session().is_some_and(|s| s.dragging) {
-                    let (damage, finished) = if let Some(session) = ui.live_text.session_mut() {
-                        if let (Some(anchor), Some(focus)) = (
-                            session.selection_range.map(|r| r.anchor),
-                            session.nearest_caret(p),
-                        ) {
-                            session.selection_range = Some(TextSelection { anchor, focus });
-                        }
-                        let ended = msg.message == WM_LBUTTONUP;
-                        if ended {
-                            session.dragging = false;
-                        }
-                        (session.damage_for_current(), ended)
-                    } else {
-                        (None, false)
-                    };
+                if let Some(session) = ui.live_text.session_mut().filter(|s| s.dragging) {
+                    let damage = session.extend_selection(p);
+                    let finished = msg.message == WM_LBUTTONUP;
                     if finished {
+                        session.dragging = false;
                         ReleaseCapture();
                     }
                     if let Some(damage) = damage {
@@ -1503,7 +1484,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                 }
                 CaptureAction::Translate => ui.open_translate_window(x, y, a),
                 CaptureAction::CopyAll => {
-                    if let Some(full) = ui.live_text.session().map(|s| s.full_text.clone()) {
+                    if let Some(full) = ui.live_text.session().map(|s| &s.full_text) {
                         let payload = wide(&full.replace("\r\n", "\n").replace('\n', "\r\n"));
                         begin_copy(hwnd, || copy_text(&payload)).map(|reply| {
                             copying = Some(PendingCopy::Text(reply, "已复制全文"));
@@ -1514,11 +1495,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                     }
                 }
                 CaptureAction::EditAll => {
-                    if let Some((png, full)) = ui
-                        .live_text
-                        .session()
-                        .map(|s| (s.png.clone(), s.full_text.clone()))
-                    {
+                    if let Some(session) = ui.live_text.session() {
                         let rect = RECT {
                             left: x + a.x,
                             top: y + a.y,
@@ -1526,10 +1503,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                             bottom: y + a.y + a.h,
                         };
                         let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-                        match ocr::show_text(hwnd, monitor, png, full) {
-                            Ok(()) => Ok(true),
-                            Err(err) => Err(err),
-                        }
+                        ocr::show_text(hwnd, monitor, &session.png, session.full_text.clone()).map(|()| true)
                     } else {
                         Ok(false)
                     }

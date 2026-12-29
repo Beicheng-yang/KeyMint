@@ -47,17 +47,6 @@ impl GifDelayAccumulator {
     }
 }
 
-/// 将 top-down BGRA 帧就地转换为不透明 RGBA 字节缓冲。
-pub fn bgra_to_rgba_opaque(bgra: &[u8], rgba: &mut Vec<u8>) {
-    rgba.resize(bgra.len(), 255);
-    for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-        dst[3] = 255;
-    }
-}
-
 struct CountingWriter<W> {
     inner: W,
     bytes: u64,
@@ -81,7 +70,6 @@ pub struct GifStream {
     width: u16,
     height: u16,
     pending: Option<(Vec<u8>, i64)>,
-    rgba_buf: Vec<u8>,
     delays: GifDelayAccumulator,
     frames_written: usize,
     limit_reason: Option<String>,
@@ -117,7 +105,6 @@ impl GifStream {
             width,
             height,
             pending: None,
-            rgba_buf: Vec::with_capacity(usize::from(width) * usize::from(height) * 4),
             delays: GifDelayAccumulator::default(),
             frames_written: 0,
             limit_reason: None,
@@ -133,10 +120,10 @@ impl GifStream {
         if self.limit_reason.is_some() {
             return Ok((false, Some(bgra)));
         }
-        let recycled = if let Some((prev_bgra, _prev_pts)) = self.pending.replace((bgra, pts_100ns))
+        let recycled = if let Some((mut prev_bgra, _)) = self.pending.replace((bgra, pts_100ns))
         {
             let delay = self.delays.next_delay_cs(pts_100ns);
-            self.write_bgra_frame(&prev_bgra, delay)?;
+            self.write_bgra_frame(&mut prev_bgra, delay)?;
             self.check_limits(pts_100ns);
             Some(prev_bgra)
         } else {
@@ -145,12 +132,16 @@ impl GifStream {
         Ok((self.limit_reason.is_none(), recycled))
     }
 
-    fn write_bgra_frame(&mut self, bgra: &[u8], delay_cs: u16) -> Result<(), String> {
+    fn write_bgra_frame(&mut self, bgra: &mut [u8], delay_cs: u16) -> Result<(), String> {
         let Some(encoder) = self.encoder.as_mut() else {
             return Ok(());
         };
-        bgra_to_rgba_opaque(bgra, &mut self.rgba_buf);
-        let mut frame = gif::Frame::from_rgba_speed(self.width, self.height, &mut self.rgba_buf, 10);
+        // 编码后只回收缓冲区，下一次抓帧会覆盖全部像素。
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+            pixel[3] = 255;
+        }
+        let mut frame = gif::Frame::from_rgba_speed(self.width, self.height, bgra, 10);
         frame.delay = delay_cs;
         frame.dispose = gif::DisposalMethod::Keep;
         encoder
@@ -175,10 +166,10 @@ impl GifStream {
     }
 
     pub fn finish(mut self, end_pts_100ns: i64) -> Result<GifOutcome, String> {
-        if let Some((last_bgra, last_pts)) = self.pending.take() {
+        if let Some((mut last_bgra, last_pts)) = self.pending.take() {
             let final_pts = end_pts_100ns.max(last_pts + 500_000);
             let delay = self.delays.next_delay_cs(final_pts);
-            self.write_bgra_frame(&last_bgra, delay)?;
+            self.write_bgra_frame(&mut last_bgra, delay)?;
         }
         let enc = self.encoder.take().ok_or("GIF 编码器状态异常。")?;
         let writer = enc
@@ -247,6 +238,16 @@ mod tests {
         let data = std::fs::read(&outcome.path).unwrap();
         assert!(data.starts_with(b"GIF89a"));
         assert_eq!(data.last(), Some(&0x3B));
+
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        let mut decoder = options.read_info(data.as_slice()).unwrap();
+        for pixel in [[0, 0, 255, 255], [0, 255, 0, 255]] {
+            let frame = decoder.read_next_frame().unwrap().unwrap();
+            assert_eq!(frame.delay, 10);
+            assert_eq!(&*frame.buffer, pixel.repeat(16));
+        }
+        assert!(decoder.read_next_frame().unwrap().is_none());
 
         let tmp2 = dir.path().join(".keymint-abort.gif");
         let out2 = dir.path().join("never.gif");

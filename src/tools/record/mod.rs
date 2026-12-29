@@ -646,7 +646,7 @@ impl Controller {
             opts.fps,
             opts.cursor_ripple,
             timeline.clone(),
-            control.clone(),
+            control,
             sink,
         )?);
 

@@ -29,16 +29,8 @@ pub(super) fn expand(r: Area, pad: i32) -> Area {
     }
 }
 
-pub(super) fn intersect(a: Area, b: Area) -> Option<Area> {
-    let x = a.x.max(b.x);
-    let y = a.y.max(b.y);
-    let w = (a.x + a.w).min(b.x + b.w) - x;
-    let h = (a.y + a.h).min(b.y + b.h) - y;
-    (w > 0 && h > 0).then_some(Area { x, y, w, h })
-}
-
 pub(super) fn intersects(a: Area, b: Area) -> bool {
-    intersect(a, b).is_some()
+    a.intersect(b).is_some()
 }
 
 pub(super) fn contains_area(outer: Area, inner: Area) -> bool {
@@ -51,15 +43,12 @@ pub(super) fn contains_area(outer: Area, inner: Area) -> bool {
 }
 
 pub(super) fn clip(a: Area, width: i32, height: i32) -> Option<Area> {
-    intersect(
-        a,
-        Area {
-            x: 0,
-            y: 0,
-            w: width,
-            h: height,
-        },
-    )
+    a.intersect(Area {
+        x: 0,
+        y: 0,
+        w: width,
+        h: height,
+    })
 }
 
 /// 覆盖 WINDOW_SHADOW 两层高斯模糊阴影及 shape() 的 1px 抗锯齿外扩边界。
@@ -118,7 +107,7 @@ fn selection_border_strips(a: Area) -> [Area; 4] {
 
 /// 将 `a \ b` 拆分为最多 4 条不重叠矩形，避免窗口悬停或拖拽选区时无效重绘重叠内部。
 fn push_diff(out: &mut Vec<Area>, a: Area, b: Area) {
-    let Some(ix) = intersect(a, b) else {
+    let Some(ix) = a.intersect(b) else {
         if a.w > 0 && a.h > 0 {
             out.push(a);
         }
@@ -159,21 +148,18 @@ fn push_diff(out: &mut Vec<Area>, a: Area, b: Area) {
 
 /// 计算两个选区状态变化时需要重绘的矩形集合（内部差集 + 双边描边）。
 fn selection_diff(old: Option<Area>, new: Option<Area>) -> Vec<Area> {
+    if old == new {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(16);
     match (old, new) {
-        (Some(a), Some(b)) if a == b => {}
         (Some(a), Some(b)) => {
             push_diff(&mut out, a, b);
             push_diff(&mut out, b, a);
             out.extend_from_slice(&selection_border_strips(a));
             out.extend_from_slice(&selection_border_strips(b));
         }
-        (Some(a), None) => {
-            out.push(expand(a, 2));
-        }
-        (None, Some(b)) => {
-            out.push(expand(b, 2));
-        }
+        (Some(a), None) | (None, Some(a)) => out.push(expand(a, 2)),
         (None, None) => {}
     }
     out
@@ -213,8 +199,7 @@ pub(super) fn handle_rects(a: Area, scale: f64) -> [Area; 8] {
 
 pub(super) fn hovered_handle(a: Area, p: (i32, i32), scale: f64) -> Option<usize> {
     HANDLE_POINTS.into_iter().position(|pt| {
-        let r = expand(handle_rect(a, pt, scale), 4);
-        p.0 >= r.x && p.0 < r.x + r.w && p.1 >= r.y && p.1 < r.y + r.h
+        expand(handle_rect(a, pt, scale), 4).contains(p)
     })
 }
 
@@ -312,7 +297,7 @@ impl PaintedSnapshot {
     }
 
     pub fn capsule_damage(&self, next: &Self) -> Vec<Area> {
-        let mut out = Vec::with_capacity(6);
+        let mut out = Vec::new();
         for (a, b) in [
             (self.capsule, next.capsule),
             (self.popover, next.popover),
@@ -337,7 +322,7 @@ impl PaintedSnapshot {
         next_handle: Option<usize>,
         active_handles: &[Area; 8],
     ) -> Vec<Area> {
-        let mut out = Vec::with_capacity(6);
+        let mut out = Vec::new();
         if self.hover_btn_rect != next_btn_rect {
             if let Some(r) = self.hover_btn_rect {
                 out.push(expand(r, 2));
@@ -466,6 +451,8 @@ mod tests {
         let mut moved = painted.clone();
         moved.capsule = Some(area(120, 510, 420, 90));
         let cap_diff = painted.capsule_damage(&moved);
+        assert!(painted.scene_damage(&painted).is_empty());
+        assert!(painted.scene_damage(&moved) == cap_diff);
         assert_eq!(cap_diff.len(), 2);
         assert!(cap_diff[0] == painted.capsule.unwrap());
         assert!(cap_diff[1] == moved.capsule.unwrap());

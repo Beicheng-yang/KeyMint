@@ -7,8 +7,8 @@ pub(crate) struct Area {
     pub(crate) w: i32,
     pub(crate) h: i32,
 }
-#[cfg(windows)]
 impl Area {
+    #[cfg(windows)]
     pub(crate) fn between(a: (i32, i32), b: (i32, i32)) -> Self {
         Self {
             x: a.0.min(b.0),
@@ -16,6 +16,13 @@ impl Area {
             w: (a.0 - b.0).abs(),
             h: (a.1 - b.1).abs(),
         }
+    }
+    pub(crate) fn intersect(self, other: Area) -> Option<Area> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let w = (self.x + self.w).min(other.x + other.w) - x;
+        let h = (self.y + self.h).min(other.y + other.h) - y;
+        (w > 0 && h > 0).then_some(Area { x, y, w, h })
     }
     pub(crate) fn contains(self, p: (i32, i32)) -> bool {
         p.0 >= self.x && p.0 < self.x + self.w && p.1 >= self.y && p.1 < self.y + self.h

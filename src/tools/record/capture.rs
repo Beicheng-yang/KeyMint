@@ -183,12 +183,11 @@ impl BoundedFrameQueue {
 
     pub fn acquire_buffer(&self) -> Vec<u8> {
         let mut inner = self.state.lock().unwrap();
-        if let Some(mut buf) = inner.pool.pop() {
-            buf.resize(inner.frame_bytes, 0);
-            buf
-        } else {
-            vec![0u8; inner.frame_bytes]
-        }
+        let bytes = inner.frame_bytes;
+        let mut buf = inner.pool.pop().unwrap_or_default();
+        drop(inner);
+        buf.resize(bytes, 0);
+        buf
     }
 
     pub fn recycle_buffer(&self, buf: Vec<u8>) {
@@ -396,7 +395,7 @@ pub mod win_capture {
     };
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
-        RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
+        RAWINPUTHEADER, RAWMOUSE, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
     };
 
     const RI_MOUSE_LEFT_BUTTON_DOWN: u32 = 0x0001;
@@ -479,7 +478,8 @@ pub mod win_capture {
             })
         }
 
-        fn snapshot_and_prune(&self, now_qpc: u64, max_age_ticks: u64) -> Vec<ClickEvent> {
+        fn snapshot_and_prune(&self, now_qpc: u64, max_age_ticks: u64, out: &mut Vec<ClickEvent>) {
+            out.clear();
             let mut list = self.clicks.lock().unwrap();
             while list
                 .front()
@@ -487,7 +487,7 @@ pub mod win_capture {
             {
                 list.pop_front();
             }
-            list.iter().copied().collect()
+            out.extend(list.iter().copied());
         }
     }
 
@@ -517,46 +517,37 @@ pub mod win_capture {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Arc<Mutex<VecDeque<ClickEvent>>>;
         match msg {
             WM_INPUT if !ptr.is_null() => {
-                let mut size = 0u32;
-                let hraw = l as HRAWINPUT;
-                GetRawInputData(
-                    hraw,
+                // 鼠标包大小固定，直接读入对齐的 RAWINPUT，省去每条消息的长度查询。
+                let mut raw: RAWINPUT = zeroed();
+                let mut size = size_of::<RAWINPUT>() as u32;
+                let read = GetRawInputData(
+                    l as HRAWINPUT,
                     RID_INPUT,
-                    null_mut(),
+                    (&mut raw as *mut RAWINPUT).cast(),
                     &mut size,
                     size_of::<RAWINPUTHEADER>() as u32,
                 );
-                if size > 0 && size <= 1024 {
-                    let mut buf = [0u8; 1024];
-                    if GetRawInputData(
-                        hraw,
-                        RID_INPUT,
-                        buf.as_mut_ptr().cast(),
-                        &mut size,
-                        size_of::<RAWINPUTHEADER>() as u32,
-                    ) == size
+                if read != u32::MAX
+                    && read as usize >= size_of::<RAWINPUTHEADER>() + size_of::<RAWMOUSE>()
+                    && raw.header.dwType == RIM_TYPEMOUSE
+                {
+                    let flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags;
+                    if flags as u32
+                        & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN)
+                        != 0
                     {
-                        let raw = &*(buf.as_ptr().cast::<RAWINPUT>());
-                        if raw.header.dwType == RIM_TYPEMOUSE {
-                            let flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags;
-                            if flags as u32
-                                & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN)
-                                != 0
-                            {
-                                let mut pt = zeroed();
-                                GetCursorPos(&mut pt);
-                                let ev = ClickEvent {
-                                    screen_x: pt.x,
-                                    screen_y: pt.y,
-                                    qpc: qpc_now(),
-                                };
-                                let mut q = (*ptr).lock().unwrap();
-                                if q.len() >= 32 {
-                                    q.pop_front();
-                                }
-                                q.push_back(ev);
-                            }
+                        let mut pt = zeroed();
+                        GetCursorPos(&mut pt);
+                        let ev = ClickEvent {
+                            screen_x: pt.x,
+                            screen_y: pt.y,
+                            qpc: qpc_now(),
+                        };
+                        let mut q = (*ptr).lock().unwrap();
+                        if q.len() >= 32 {
+                            q.pop_front();
                         }
+                        q.push_back(ev);
                     }
                 }
                 DefWindowProcW(hwnd, msg, w, l)
@@ -664,6 +655,7 @@ pub mod win_capture {
                     let freq = qpc_freq();
                     let interval_ticks = (freq / u64::from(fps.max(1))).max(1);
                     let ripple_ticks = (freq * 320) / 1000;
+                    let mut clicks = Vec::new();
                     let mut next_tick = qpc_now();
 
                     while !control.stop.load(Ordering::Acquire) {
@@ -692,14 +684,15 @@ pub mod win_capture {
                             SRCCOPY,
                         ) != 0
                         {
+                            GdiFlush();
                             if cursor_ripple {
-                                GdiFlush();
                                 let px_buf = std::slice::from_raw_parts_mut(
                                     surf.bits,
                                     (cap_w * cap_h * 4) as usize,
                                 );
                                 if let Some(ref listener) = mouse {
-                                    for ev in listener.snapshot_and_prune(capture_qpc, ripple_ticks) {
+                                    listener.snapshot_and_prune(capture_qpc, ripple_ticks, &mut clicks);
+                                    for ev in &clicks {
                                         let progress = capture_qpc.saturating_sub(ev.qpc) as f32
                                             / ripple_ticks.max(1) as f32;
                                         render_click_ripple(
@@ -714,8 +707,6 @@ pub mod win_capture {
                                     }
                                 }
                                 draw_cursor_into_surface(&mut surf, sel, cap_w, cap_h);
-                            } else {
-                                GdiFlush();
                             }
 
                             let pts = timeline.lock().unwrap().effective_100ns(capture_qpc);

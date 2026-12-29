@@ -3,7 +3,7 @@
 
 use super::{
     prepare_damage::{
-        clip, contains_area, expand, handle_rects, hovered_handle, intersect, intersects,
+        clip, contains_area, expand, handle_rects, hovered_handle, intersects,
         resolve_prepare_cursor, window_shadow_bounds, PaintedSnapshot, PrepareCursor,
         HANDLE_POINTS,
     },
@@ -202,8 +202,6 @@ struct PrepareState {
     original: Surface,
     shade: Surface,
     frame: Surface,
-    font_ui: HFONT,
-    font_bold: HFONT,
     cursors: CursorSet,
     windows: Vec<Area>,
     monitors: Vec<Rect>,
@@ -236,21 +234,12 @@ struct PrepareState {
     painted: Option<PaintedSnapshot>,
 }
 
-impl Drop for PrepareState {
-    fn drop(&mut self) {
-        unsafe {
-            DeleteObject(self.font_ui);
-            DeleteObject(self.font_bold);
-        }
-    }
-}
-
 struct CapsuleLayout {
     bar: Area,
-    items: Vec<(PrepBtn, Area)>,
-    dividers: Vec<Area>,
+    items: [(PrepBtn, Area); 11],
+    dividers: [Area; 3],
     popover: Option<(Area, i32, bool)>,
-    pop_items: Vec<(PrepBtn, Area)>,
+    pop_items: Option<[(PrepBtn, Area); 4]>,
     pop_divider: Option<Area>,
 }
 
@@ -324,7 +313,7 @@ impl PrepareState {
         let gap = self.u(4);
         let sep_gap = self.u(5);
 
-        let specs: &[(PrepBtn, i32)] = &[
+        let specs = [
             (PrepBtn::Grip, self.u(18)),
             (PrepBtn::SwitchCapture, self.u(32)),
             (PrepBtn::Scope, self.u(32)),
@@ -374,8 +363,8 @@ impl PrepareState {
             w: total_w,
             h,
         };
-        let mut items = Vec::with_capacity(16);
-        let mut dividers = Vec::with_capacity(3);
+        let mut items = specs.map(|(btn, _)| (btn, Area::default()));
+        let mut dividers = [Area::default(); 3];
         let mut cx = bx + pad_l;
         let mut audio_center_x = bx + total_w / 2;
         for (idx, &(btn, bw)) in specs.iter().enumerate() {
@@ -388,17 +377,17 @@ impl PrepareState {
             if btn == PrepBtn::Audio {
                 audio_center_x = rect.x + rect.w / 2;
             }
-            items.push((btn, rect));
+            items[idx].1 = rect;
             cx += bw;
             if idx + 1 < specs.len() {
-                if sep_after.contains(&idx) {
+                if let Some(i) = sep_after.iter().position(|&after| after == idx) {
                     cx += sep_gap;
-                    dividers.push(Area {
+                    dividers[i] = Area {
                         x: cx,
                         y: by + (h - sep_h) / 2,
                         w: 1,
                         h: sep_h,
-                    });
+                    };
                     cx += 1 + sep_gap;
                 } else {
                     cx += gap;
@@ -407,12 +396,11 @@ impl PrepareState {
         }
 
         let mut popover = None;
-        let mut pop_items = Vec::new();
+        let mut pop_items = None;
         let mut pop_divider = None;
         if self.audio_popover && self.format == RecordFormat::Mp4 {
             let pw = self.u(276);
             let ph = self.u(42);
-            let arrow = self.u(6);
             let pgap = self.u(10);
             let px = (audio_center_x - pw / 2).clamp(m.x, (m.x + m.w - pw).max(m.x));
             let below = by + h + pgap + ph <= m.y + m.h;
@@ -422,7 +410,6 @@ impl PrepareState {
                 by - pgap - ph
             };
             let arrow_x = audio_center_x.clamp(px + self.u(18), px + pw - self.u(18));
-            let _ = arrow;
             let parea = Area {
                 x: px,
                 y: py,
@@ -433,7 +420,7 @@ impl PrepareState {
             let sw_x = px + self.u(42);
             let sw_w = self.u(34);
             let sw_h = self.u(18);
-            pop_items.push((
+            let switch = (
                 PrepBtn::AudioSwitch,
                 Area {
                     x: sw_x,
@@ -441,7 +428,7 @@ impl PrepareState {
                     w: sw_w,
                     h: sw_h,
                 },
-            ));
+            );
             let div_x = sw_x + sw_w + self.u(8);
             pop_divider = Some(Area {
                 x: div_x,
@@ -452,22 +439,16 @@ impl PrepareState {
             let mut chip_x = div_x + 1 + self.u(8);
             let chip_h = self.u(26);
             let chip_y = py + (ph - chip_h) / 2;
-            for (kind, cw) in [
+            let [system, mic, both] = [
                 (RecordAudio::System, self.u(48)),
                 (RecordAudio::Mic, self.u(60)),
                 (RecordAudio::Both, self.u(48)),
-            ] {
-                pop_items.push((
-                    PrepBtn::AudioChip(kind),
-                    Area {
-                        x: chip_x,
-                        y: chip_y,
-                        w: cw,
-                        h: chip_h,
-                    },
-                ));
-                chip_x += cw + self.u(6);
-            }
+            ].map(|(kind, w)| {
+                let rect = Area { x: chip_x, y: chip_y, w, h: chip_h };
+                chip_x += w + self.u(6);
+                (PrepBtn::AudioChip(kind), rect)
+            });
+            pop_items = Some([switch, system, mic, both]);
         }
 
         CapsuleLayout {
@@ -483,7 +464,7 @@ impl PrepareState {
     fn hit(&self, sel: Area, p: (i32, i32)) -> Option<PrepBtn> {
         let lay = self.capsule(sel);
         if let Some((pop, _, _)) = lay.popover {
-            if let Some((btn, _)) = lay.pop_items.iter().find(|(_, r)| r.contains(p)) {
+            if let Some((btn, _)) = lay.pop_items.iter().flatten().find(|(_, r)| r.contains(p)) {
                 return Some(*btn);
             }
             if pop.contains(p) {
@@ -606,7 +587,7 @@ impl PrepareState {
                 let hover_btn_rect = self.hover_btn.and_then(|btn| {
                     lay.items
                         .iter()
-                        .chain(lay.pop_items.iter())
+                        .chain(lay.pop_items.iter().flatten())
                         .find(|(b, _)| *b == btn)
                         .map(|(_, r)| *r)
                 });
@@ -691,7 +672,7 @@ impl PrepareState {
             let btn_rect = self.hover_btn.and_then(|btn| {
                 lay.items
                     .iter()
-                    .chain(lay.pop_items.iter())
+                    .chain(lay.pop_items.iter().flatten())
                     .find(|(b, _)| *b == btn)
                     .map(|(_, r)| *r)
             });
@@ -756,7 +737,7 @@ impl PrepareState {
         SetBkMode(dc, TRANSPARENT as _);
 
         if let Some(a) = self.selection.or(self.hover) {
-            if let Some(inner) = intersect(a, dirty) {
+            if let Some(inner) = a.intersect(dirty) {
                 BitBlt(
                     dc,
                     inner.x,
@@ -1224,7 +1205,7 @@ impl PrepareState {
                         false,
                         self.dpi,
                     );
-                    for &(btn, r) in &lay.pop_items {
+                    for &(btn, r) in lay.pop_items.iter().flatten() {
                         match btn {
                             PrepBtn::AudioSwitch => {
                                 let on = audio != RecordAudio::Off;
@@ -1425,8 +1406,6 @@ impl PrepareOverlay {
             original,
             shade,
             frame,
-            font_ui: font(12, dpi, false, false),
-            font_bold: font(12, dpi, true, false),
             cursors,
             windows,
             monitors,
@@ -2277,53 +2256,26 @@ impl MiniState {
         }
     }
 
-    fn buttons(&self) -> Vec<(MiniBtn, Area)> {
+    fn buttons(&self) -> impl Iterator<Item = (MiniBtn, Area)> {
         let b = self.bar_area();
-        let bh = self.u(28);
-        let by = b.y + (b.h - bh) / 2;
-        if self.confirm_cancel {
-            return vec![
-                (
-                    MiniBtn::ConfirmKeep,
-                    Area {
-                        x: b.x + self.u(108),
-                        y: by,
-                        w: self.u(56),
-                        h: bh,
-                    },
-                ),
-                (
-                    MiniBtn::ConfirmDiscard,
-                    Area {
-                        x: b.x + self.u(170),
-                        y: by,
-                        w: self.u(56),
-                        h: bh,
-                    },
-                ),
-            ];
-        }
-        let mut x = b.x + self.u(112);
-        let step = self.u(31);
-        let mut list = Vec::with_capacity(4);
-        for btn in [MiniBtn::Pause, MiniBtn::Mute, MiniBtn::Stop, MiniBtn::Cancel] {
-            list.push((
-                btn,
-                Area {
-                    x,
-                    y: by,
-                    w: bh,
-                    h: bh,
-                },
-            ));
-            x += step;
-        }
-        list
+        let h = self.u(28);
+        let y = b.y + (b.h - h) / 2;
+        let (buttons, offset, step, w) = if self.confirm_cancel {
+            let left = self.u(108);
+            let buttons = &[MiniBtn::ConfirmKeep, MiniBtn::ConfirmDiscard][..];
+            (buttons, left, self.u(170) - left, self.u(56))
+        } else {
+            let buttons = &[MiniBtn::Pause, MiniBtn::Mute, MiniBtn::Stop, MiniBtn::Cancel][..];
+            (buttons, self.u(112), self.u(31), h)
+        };
+        let x = b.x + offset;
+        buttons.iter().copied().enumerate().map(move |(i, button)| {
+            (button, Area { x: x + i as i32 * step, y, w, h })
+        })
     }
 
     fn hit(&self, p: (i32, i32)) -> Option<MiniBtn> {
         self.buttons()
-            .into_iter()
             .find(|(_, r)| r.contains(p))
             .map(|(b, _)| b)
     }

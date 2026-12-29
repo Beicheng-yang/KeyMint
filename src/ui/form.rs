@@ -207,9 +207,9 @@ pub unsafe fn window_text(hwnd: HWND) -> String {
 }
 
 pub unsafe fn fill(dc: HDC, r: &RECT, color: u32) {
-    let brush = CreateSolidBrush(colorref(color));
-    FillRect(dc, r, brush);
-    DeleteObject(brush);
+    let previous = SetDCBrushColor(dc, colorref(color));
+    FillRect(dc, r, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, previous);
 }
 
 pub unsafe fn draw_button(

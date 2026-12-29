@@ -1,5 +1,6 @@
 use super::*;
 #[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum Tool {
     Select,
     Pen,

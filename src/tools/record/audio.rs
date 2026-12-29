@@ -620,12 +620,11 @@ pub mod win_audio {
 
         pub fn acquire_video_buf(&self) -> Vec<u8> {
             let mut inner = self.inner.lock().unwrap();
-            if let Some(mut buf) = inner.pool.pop() {
-                buf.resize(inner.frame_bytes, 0);
-                buf
-            } else {
-                vec![0u8; inner.frame_bytes]
-            }
+            let bytes = inner.frame_bytes;
+            let mut buf = inner.pool.pop().unwrap_or_default();
+            drop(inner);
+            buf.resize(bytes, 0);
+            buf
         }
 
         pub fn recycle_video_buf(&self, buf: Vec<u8>) {

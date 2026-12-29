@@ -4,6 +4,38 @@ use crate::core::{gfx::*, win::*};
 pub const DECORATION_CLASS: &str = "KeyMint.Shell.Decoration";
 pub const SHADOW_MARGIN: i32 = 32;
 
+pub unsafe fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut r: RECT = zeroed();
+    GetClientRect(hwnd, &mut r);
+    (r.right, r.bottom)
+}
+
+pub unsafe fn work_area(hwnd: HWND) -> RECT {
+    let mut info: MONITORINFO = zeroed();
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+    info.rcWork
+}
+
+pub unsafe fn dialog_message(windows: &std::cell::RefCell<Vec<HWND>>, msg: &MSG) -> bool {
+    if msg.hwnd.is_null() || windows.borrow().is_empty() {
+        return false;
+    }
+    let root = GetAncestor(msg.hwnd, GA_ROOT);
+    // IsDialogMessageW 可能同步关闭窗口，调用前释放列表借用。
+    let active = windows.borrow().contains(&root);
+    active && IsDialogMessageW(root, msg) != 0
+}
+
+pub unsafe fn close_dialogs(windows: &std::cell::RefCell<Vec<HWND>>) {
+    let windows = windows.borrow().clone();
+    for window in windows {
+        if IsWindow(window) != 0 {
+            DestroyWindow(window);
+        }
+    }
+}
+
 pub fn point(l: LPARAM) -> (i32, i32) {
     (l as i16 as i32, (l >> 16) as i16 as i32)
 }

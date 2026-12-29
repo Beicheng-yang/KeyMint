@@ -90,9 +90,23 @@ fn base(config: &Config) -> Result<PathBuf> {
     }
 }
 
-fn sorted(mut rows: Vec<Row>) -> Vec<Row> {
-    rows.sort_unstable_by_key(|row| std::cmp::Reverse((row.last_copied_ms, row.id)));
-    rows
+const RECENT_LIMIT: usize = 5;
+
+fn recency(row: &Row) -> std::cmp::Reverse<(u64, u64)> {
+    std::cmp::Reverse((row.last_copied_ms, row.id))
+}
+
+// 托盘只展示前五条，扫描时仅保留行引用，避免复制、排序整个历史库。
+fn recent_rows(rows: &[Row]) -> Vec<&Row> {
+    let mut recent: Vec<&Row> = Vec::with_capacity(RECENT_LIMIT);
+    for row in rows {
+        let pos = recent.partition_point(|other| recency(other) < recency(row));
+        if pos < RECENT_LIMIT {
+            recent.truncate(RECENT_LIMIT - 1);
+            recent.insert(pos, row);
+        }
+    }
+    recent
 }
 
 impl Worker {
@@ -106,24 +120,25 @@ impl Worker {
         self.generation += 1;
         let store = &self.store;
         let rows = store.rows();
-        let mut recent = Vec::with_capacity(5);
-        for row in sorted(rows.to_vec()).into_iter().take(5) {
-            let thumb = match store.detail(&row, true) {
+        let used_bytes = store.used();
+        let mut recent = Vec::with_capacity(RECENT_LIMIT);
+        for row in recent_rows(rows) {
+            let thumb = match store.detail(row, true) {
                 Ok(data) => data.and_then(|b| pixels::decode_png(&b)).map(Arc::new),
                 Err(error) => {
                     eprintln!("无法读取近期剪贴板缩略图：{error}");
                     None
                 }
             };
-            recent.push((row, thumb));
+            recent.push((row.clone(), thumb));
         }
-        *self.snapshot.lock().unwrap() = Arc::new(Snapshot {
+        let snapshot = Arc::new(Snapshot {
             store_id: self.store_id,
             generation: self.generation,
-            used_bytes: store.used(),
+            used_bytes,
             limit_bytes: store.limit,
             skip_starred: store.skip_starred,
-            note: if store.used() > store.limit && store.note.is_empty() {
+            note: if used_bytes > store.limit && store.note.is_empty() {
                 "剪贴板空间超出上限。".into()
             } else {
                 store.note.clone()
@@ -131,6 +146,7 @@ impl Worker {
             recent,
             total: rows.len(),
         });
+        *self.snapshot.lock().unwrap() = snapshot;
     }
 }
 
@@ -154,7 +170,8 @@ fn read_entry(store: &Store, id: u64) -> Result<Entry> {
 
 impl Library {
     pub fn start(config: &Config, capacity: Arc<AtomicU64>) -> Result<Self> {
-        let config = config.clone();
+        let directory = base(config);
+        let skip_starred = config.clipboard_skip_starred;
         let (tx, rx) = mpsc::channel::<Job>();
         let (ready, wait) = mpsc::sync_channel(0);
         let snapshot = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
@@ -162,12 +179,12 @@ impl Library {
         thread::Builder::new()
             .name("keymint-clipboard-store".into())
             .spawn(move || {
-                let startup = base(&config).and_then(|base| {
+                let startup = directory.and_then(|base| {
                     let limit = capacity.load(Ordering::Relaxed);
-                    let mut store = Store::open(&base, limit, config.clipboard_skip_starred)
+                    let mut store = Store::open(&base, limit, skip_starred)
                         .map_err(|e| e.to_string())?;
                     store
-                        .resize(limit, config.clipboard_skip_starred)
+                        .resize(limit, skip_starred)
                         .map_err(|e| e.to_string())?;
                     Ok(Worker {
                         store,
@@ -250,18 +267,22 @@ impl Library {
                             .store
                             .detail(row, false)
                             .map_err(|e| e.to_string())?
-                            .is_some_and(|data| {
-                                String::from_utf8_lossy(&data)
-                                    .to_lowercase()
-                                    .contains(&query)
+                            .is_some_and(|mut data| {
+                                if data.is_ascii() {
+                                    data.make_ascii_lowercase();
+                                    String::from_utf8_lossy(&data).contains(&query)
+                                } else {
+                                    String::from_utf8_lossy(&data).to_lowercase().contains(&query)
+                                }
                             }))
                 {
                     result.push(row.clone());
                 }
             }
+            result.sort_unstable_by_key(recency);
             Ok(StoreData {
                 store_id: worker.store_id,
-                value: sorted(result),
+                value: result,
             })
         })
     }
@@ -405,6 +426,45 @@ mod tests {
     use super::super::codec::classify;
     use super::*;
     use std::{collections::HashMap, time::Duration};
+
+    #[test]
+    fn recent_rows_match_full_sort_including_timestamp_ties() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().canonicalize().unwrap(), 1024, false).unwrap();
+        for i in 0..12 {
+            store.insert(classify(format!("row {i}")), String::new()).unwrap();
+        }
+        let mut rows = store.rows().to_vec();
+        for row in &mut rows {
+            row.last_copied_ms = row.id % 3;
+        }
+        for len in 0..=rows.len() {
+            let mut expected = rows[..len].to_vec();
+            expected.sort_unstable_by_key(recency);
+            let actual = recent_rows(&rows[..len]);
+            assert!(actual.iter().map(|r| r.id).eq(expected.iter().take(5).map(|r| r.id)));
+        }
+    }
+
+    #[test]
+    fn body_search_preserves_unicode_case_folding_and_original_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            clipboard_dir: dir.path().canonicalize().unwrap().to_str().unwrap().into(),
+            ..Config::default()
+        };
+        let library = Library::start(&config, Arc::new(AtomicU64::new(4096))).unwrap();
+        for suffix in ["InDEX", "中文 İSTANBUL"] {
+            let original = format!("{} {suffix}", "a".repeat(180));
+            library.ingest(classify(original.clone()), String::new());
+            let query = library.query(None, false, suffix.to_lowercase()).unwrap();
+            let found = query.recv().unwrap().unwrap();
+            assert_eq!(found.value.len(), 1);
+            let key = (found.store_id, found.value[0].id);
+            let entry = library.detail(key).unwrap().recv().unwrap().unwrap();
+            assert_eq!(entry.value.main, original.as_bytes());
+        }
+    }
 
     #[test]
     fn switching_libraries_isolates_equal_row_ids() {

@@ -9,7 +9,7 @@ use crate::ocr_output::{OcrLine, OcrOutput, Point, Rect};
 #[cfg(windows)]
 use crate::{
     core::win::*,
-    tools::ocr::output::{OcrLine, OcrOutput, Point, Rect},
+    tools::ocr::output::{OcrLine, OcrOutput, Rect},
     ui::theme as mica,
 };
 
@@ -47,6 +47,10 @@ impl LiveTextState {
         matches!(self, Self::Loading { .. })
     }
 
+    pub(super) fn matches_job(&self, session: u64, revision: u64) -> bool {
+        matches!(self, Self::Loading { session: s, revision: r } if (*s, *r) == (session, revision))
+    }
+
     pub(super) fn session(&self) -> Option<&LiveTextSession> {
         match self {
             Self::Ready(session) => Some(session),
@@ -70,19 +74,12 @@ impl LiveTextState {
 }
 
 /// 单行识字结果及划词所需的归一化字符边界。
-#[derive(Clone)]
 pub(super) struct LiveLine {
     pub text: String,
     /// 覆盖层坐标下的原始行框。
     pub raw_rect: Area,
     /// 覆盖层坐标下微扩后的圆角亮出区域（用于挖空与选中底色）。
     pub visual_rect: Area,
-    /// 原始四角点（相对于选区图像像素），保留供阶段 3 译文排版使用。
-    #[allow(dead_code)]
-    pub quad: [Point; 4],
-    /// 引擎置信度均值，保留供阶段 3 参考。
-    #[allow(dead_code)]
-    pub score: Option<f32>,
     /// 各 UTF-8 字符边界字节偏移，长度 = char_count + 1。
     pub char_offsets: Vec<usize>,
     /// 各 UTF-8 字符边界在 [0.0, 1.0] 内的归一化累计宽度，长度 = char_count + 1。
@@ -193,20 +190,11 @@ impl LiveTextSession {
     fn build_core(
         selection: Area,
         output: OcrOutput,
-        png: Vec<u8>,
-        mut measure: impl FnMut(&str, Area) -> Vec<f32>,
-    ) -> (
-        Area,
-        String,
-        Vec<LiveLine>,
-        bool,
-        Vec<u8>,
-        Vec<YEntry>,
-        Vec<i32>,
-    ) {
+        mut measure: impl FnMut(&str) -> Vec<f32>,
+    ) -> (String, Vec<LiveLine>, bool, Vec<YEntry>, Vec<i32>) {
         let OcrOutput {
             full_text,
-            lines: raw_lines,
+            lines: mut raw_lines,
             geometry_degraded,
         } = output;
         let ordered = if geometry_degraded {
@@ -216,7 +204,7 @@ impl LiveTextSession {
             order
                 .into_iter()
                 .filter_map(|idx| {
-                    let line = &raw_lines[idx];
+                    let line = &mut raw_lines[idx];
                     if line.text.is_empty() {
                         return None;
                     }
@@ -226,13 +214,11 @@ impl LiveTextSession {
                     }
                     let visual_rect = expand_visual_rect(raw_rect, selection);
                     let char_offsets = utf8_char_offsets(&line.text);
-                    let norm_x = measure(&line.text, raw_rect);
+                    let norm_x = measure(&line.text);
                     Some(LiveLine {
-                        text: line.text.clone(),
+                        text: std::mem::take(&mut line.text),
                         raw_rect,
                         visual_rect,
-                        quad: line.quad,
-                        score: line.score,
                         char_offsets,
                         norm_x,
                     })
@@ -240,15 +226,7 @@ impl LiveTextSession {
                 .collect::<Vec<_>>()
         };
         let (y_index, max_bottom) = build_y_index(&ordered);
-        (
-            selection,
-            full_text,
-            ordered,
-            geometry_degraded,
-            png,
-            y_index,
-            max_bottom,
-        )
+        (full_text, ordered, geometry_degraded, y_index, max_bottom)
     }
 
     #[cfg(windows)]
@@ -259,10 +237,8 @@ impl LiveTextSession {
         original: &Surface,
         measure_dc: HDC,
     ) -> Result<Self> {
-        let (selection, full_text, lines, geometry_degraded, png, y_index, max_bottom) =
-            Self::build_core(selection, output, png, |text, _rect| {
-                measure_norm_x(measure_dc, text)
-            });
+        let (full_text, lines, geometry_degraded, y_index, max_bottom) =
+            Self::build_core(selection, output, |text| measure_norm_x(measure_dc, text));
         let base = compose_static_base(original, selection, &lines)?;
         Ok(Self {
             selection,
@@ -287,21 +263,17 @@ impl LiveTextSession {
         self.full_text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect()
     }
 
-    pub(super) fn display_lines(&self) -> &[LiveLine] {
-        &self.lines
-    }
-
     /// 通过 y 区间索引快速命中文字行（严格检查扩充后的高亮框）。
     pub(super) fn hit_line(&self, p: (i32, i32)) -> Option<usize> {
         let (index, bottoms) = (&self.y_index, &self.max_bottom);
-        let lines = self.display_lines();
+        let lines = &self.lines;
         let hi = index.partition_point(|e| e.top <= p.1);
         for i in (0..hi).rev() {
             if bottoms[i] < p.1 {
                 break;
             }
             let entry = index[i];
-            if entry.bottom >= p.1 && area_contains(lines[entry.line_idx].visual_rect, p) {
+            if entry.bottom >= p.1 && lines[entry.line_idx].visual_rect.contains(p) {
                 return Some(entry.line_idx);
             }
         }
@@ -310,18 +282,18 @@ impl LiveTextSession {
 
     /// 精确命中或吸附到最近文字行的字符插字符位置（拖拽跨行间隙时使用）。
     pub(super) fn nearest_caret(&self, p: (i32, i32)) -> Option<TextPos> {
-        if self.display_lines().is_empty() {
+        if self.lines.is_empty() {
             return None;
         }
         if let Some(idx) = self.hit_line(p) {
             return Some(TextPos {
                 line: idx,
-                char_idx: self.display_lines()[idx].char_index_at_x(p.0),
+                char_idx: self.lines[idx].char_index_at_x(p.0),
             });
         }
         // 未直接命中时优先按垂直距离吸附，同 y 带内按水平距离区分左右分栏。
         let best = self
-            .display_lines()
+            .lines
             .iter()
             .enumerate()
             .min_by_key(|(_, line)| {
@@ -345,52 +317,52 @@ impl LiveTextSession {
             .map(|(idx, _)| idx)?;
         Some(TextPos {
             line: best,
-            char_idx: self.display_lines()[best].char_index_at_x(p.0),
+            char_idx: self.lines[best].char_index_at_x(p.0),
         })
     }
 
-    /// 计算当前选区对应的逐行高亮矩形列表。
-    pub(super) fn highlight_rects(&self) -> Vec<Area> {
-        let Some(sel) = self.selection_range.filter(|s| !s.is_empty()) else {
-            return Vec::new();
-        };
-        let (start, end) = sel.ordered();
-        let mut rects = Vec::new();
-        for idx in start.line..=end.line.min(self.display_lines().len().saturating_sub(1)) {
-            let line = &self.display_lines()[idx];
-            let lo = if idx == start.line { start.char_idx } else { 0 };
-            let hi = if idx == end.line {
-                end.char_idx
-            } else {
-                line.char_count()
-            };
-            if let Some(rect) = line.range_rect(lo, hi) {
-                rects.push(rect);
-            }
+    pub(super) fn extend_selection(&mut self, p: (i32, i32)) -> Option<Area> {
+        let selection = self.selection_range?;
+        let focus = self.nearest_caret(p)?;
+        if selection.focus == focus {
+            return None;
         }
-        rects
+        self.selection_range = Some(TextSelection { focus, ..selection });
+        self.damage_for_current()
+    }
+
+    fn highlight_rects(&self) -> impl Iterator<Item = Area> + '_ {
+        self.selection_range.filter(|s| !s.is_empty()).into_iter().flat_map(move |sel| {
+            let (start, end) = sel.ordered();
+            (start.line..=end.line.min(self.lines.len().saturating_sub(1))).filter_map(move |idx| {
+                let line = &self.lines[idx];
+                let lo = if idx == start.line { start.char_idx } else { 0 };
+                let hi = if idx == end.line { end.char_idx } else { line.char_count() };
+                line.range_rect(lo, hi)
+            })
+        })
     }
 
     /// 提取当前选中文本（按阅读顺序跨行以 `\n` 连接，严格 UTF-8 字符边界）。
     pub(super) fn selected_text(&self) -> Option<String> {
         let sel = self.selection_range.filter(|s| !s.is_empty())?;
         let (start, end) = sel.ordered();
-        extract_selected_text(self.display_lines(), start, end)
+        extract_selected_text(&self.lines, start, end)
     }
 
     /// 返回用于 Ctrl+C 的文本及提示文案：有蓝选复制选区，否则复制全文。
     #[cfg(windows)]
-    pub(super) fn copy_payload(&self) -> (&'static str, String) {
+    pub(super) fn copy_payload(&self) -> (&'static str, std::borrow::Cow<'_, str>) {
         if let Some(selected) = self.selected_text().filter(|s| !s.is_empty()) {
-            ("已复制选中文字", selected)
+            ("已复制选中文字", selected.into())
         } else {
-            ("已复制全文", self.full_text.clone())
+            ("已复制全文", self.full_text.as_str().into())
         }
     }
 
     /// 更新划词状态并返回需要局部刷新的脏矩形（旧选区 ∪ 新选区）。
     pub(super) fn damage_for_current(&mut self) -> Option<Area> {
-        let next_bounds = union_areas(&self.highlight_rects());
+        let next_bounds = self.highlight_rects().filter(|r| r.w > 0 && r.h > 0).reduce(merge_rect);
         let damage = merge_damage(self.painted_bounds, next_bounds);
         // 同步更新已绘制目标边界，若无变化则返回 None 避免多余重绘。
         if self.painted_bounds == next_bounds {
@@ -412,22 +384,19 @@ impl LiveTextSession {
     #[cfg(windows)]
     pub(super) unsafe fn paint_into(&self, frame: &Surface, clip: Area) {
         self.blit_layer(frame, clip, self.selection, &self.base);
-        let rects = self.highlight_rects();
-        if rects.is_empty() {
+        let mut rects = self.highlight_rects().filter_map(|r| r.intersect(clip)).peekable();
+        if rects.peek().is_none() {
             return;
         }
         GdiFlush();
         let pixels = std::slice::from_raw_parts_mut(frame.bits, (frame.w * frame.h) as usize * 4);
-        for rect in rects {
-            let Some(area) = intersect_area(rect, clip) else {
-                continue;
-            };
+        for area in rects {
             blend_rect_bgra(pixels, frame.w, area, HIGHLIGHT_COLOR, HIGHLIGHT_ALPHA);
         }
     }
     #[cfg(windows)]
     unsafe fn blit_layer(&self, frame: &Surface, clip: Area, area: Area, surface: &Surface) {
-        if let Some(target) = intersect_area(area, clip) {
+        if let Some(target) = area.intersect(clip) {
             BitBlt(frame.dc, target.x, target.y, target.w, target.h, surface.dc,
                 target.x - area.x, target.y - area.y, SRCCOPY);
         }
@@ -449,12 +418,6 @@ pub(super) fn merge_rect(a: Area, b: Area) -> Area {
     }
 }
 
-pub(super) fn union_areas(rects: &[Area]) -> Option<Area> {
-    let mut iter = rects.iter().copied().filter(|r| r.w > 0 && r.h > 0);
-    let first = iter.next()?;
-    Some(iter.fold(first, merge_rect))
-}
-
 /// 合并旧选区与新选区为局部脏矩形（旧选区 ∪ 新选区）。
 pub(super) fn merge_damage(old: Option<Area>, new: Option<Area>) -> Option<Area> {
     match (old, new) {
@@ -463,23 +426,6 @@ pub(super) fn merge_damage(old: Option<Area>, new: Option<Area>) -> Option<Area>
         (None, Some(b)) => Some(b),
         (None, None) => None,
     }
-}
-
-fn area_contains(a: Area, p: (i32, i32)) -> bool {
-    p.0 >= a.x && p.0 < a.x + a.w && p.1 >= a.y && p.1 < a.y + a.h
-}
-
-pub(super) fn intersect_area(a: Area, b: Area) -> Option<Area> {
-    let left = a.x.max(b.x);
-    let top = a.y.max(b.y);
-    let right = (a.x + a.w).min(b.x + b.w);
-    let bottom = (a.y + a.h).min(b.y + b.h);
-    (right > left && bottom > top).then_some(Area {
-        x: left,
-        y: top,
-        w: right - left,
-        h: bottom - top,
-    })
 }
 
 #[cfg(windows)]
@@ -703,15 +649,10 @@ fn find_vertical_split(lines: &[OcrLine], idxs: &mut [usize], h_med: f32) -> Opt
     }
     let col_gap = (h_med * 1.2).max(20.0) as i64;
     idxs.sort_by_key(|&i| (lines[i].rect.left, lines[i].rect.top));
-    let mut prefix_max_right = Vec::with_capacity(idxs.len());
-    let mut cur_max = i64::MIN;
-    for &i in idxs.iter() {
-        cur_max = cur_max.max(i64::from(lines[i].rect.right));
-        prefix_max_right.push(cur_max);
-    }
     let mut best: Option<(i64, usize)> = None;
+    let mut left_max = i64::MIN;
     for split in 1..idxs.len() {
-        let left_max = prefix_max_right[split - 1];
+        left_max = left_max.max(i64::from(lines[idxs[split - 1]].rect.right));
         let right_min = i64::from(lines[idxs[split]].rect.left);
         let gap = right_min - left_max;
         if gap < col_gap {
@@ -732,24 +673,6 @@ fn find_horizontal_split(lines: &[OcrLine], idxs: &mut [usize]) -> Option<usize>
         return None;
     }
     idxs.sort_by_key(|&i| (lines[i].rect.top, lines[i].rect.left));
-    let mut prefix_max_bottom = Vec::with_capacity(idxs.len());
-    let mut cur_max = i64::MIN;
-    for &i in idxs.iter() {
-        cur_max = cur_max.max(i64::from(lines[i].rect.bottom));
-        prefix_max_bottom.push(cur_max);
-    }
-    let mut candidates = Vec::new();
-    for split in 1..idxs.len() {
-        let upper_max = prefix_max_bottom[split - 1];
-        let lower_min = i64::from(lines[idxs[split]].rect.top);
-        let gap = lower_min - upper_max;
-        if gap > 0 {
-            candidates.push(split);
-        }
-    }
-    if candidates.is_empty() {
-        return None;
-    }
     // 优先剥离全宽通栏行（标题、页脚、通栏分隔行），避免误切分两栏内部的行间距。
     let min_left = idxs.iter().map(|&i| lines[i].rect.left).min().unwrap_or(0);
     let max_right = idxs.iter().map(|&i| lines[i].rect.right).max().unwrap_or(0);
@@ -757,10 +680,13 @@ fn find_horizontal_split(lines: &[OcrLine], idxs: &mut [usize]) -> Option<usize>
     let is_wide = |i: usize| {
         (lines[i].rect.right.saturating_sub(lines[i].rect.left) + 1) as f32 >= total_w * 0.75
     };
-    for &split in &candidates {
-        let upper_wide = idxs[..split].iter().all(|&i| is_wide(i));
-        let lower_wide = idxs[split..].iter().all(|&i| is_wide(i));
-        if upper_wide != lower_wide {
+    // 首末窄行之间的切点两侧均含窄行，无需逐个重扫上下两段。
+    let first = idxs.iter().position(|&i| !is_wide(i))?;
+    let last = idxs.iter().rposition(|&i| !is_wide(i))?;
+    let mut upper_max = 0;
+    for split in 1..idxs.len() {
+        upper_max = upper_max.max(lines[idxs[split - 1]].rect.bottom);
+        if (split <= first || split > last) && lines[idxs[split]].rect.top > upper_max {
             return Some(split);
         }
     }
@@ -927,6 +853,8 @@ fn blend_rect_bgra(pixels: &mut [u8], stride_px: i32, area: Area, bgr: [u8; 3], 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::tools::ocr::output::Point;
 
     fn line(left: u32, top: u32, right: u32, bottom: u32, text: &str) -> OcrLine {
         OcrLine {
@@ -1014,8 +942,6 @@ mod tests {
                     w: 184,
                     h: 28,
                 },
-                quad: [Point { x: 0, y: 0 }; 4],
-                score: None,
                 char_offsets: utf8_char_offsets("第一行Hello"),
                 norm_x: estimate_norm_x("第一行Hello"),
             },
@@ -1033,8 +959,6 @@ mod tests {
                     w: 204,
                     h: 28,
                 },
-                quad: [Point { x: 0, y: 0 }; 4],
-                score: None,
                 char_offsets: utf8_char_offsets("😀第二行，end"),
                 norm_x: estimate_norm_x("😀第二行，end"),
             },
@@ -1121,6 +1045,17 @@ mod tests {
     }
 
     #[test]
+    fn live_ocr_accepts_only_the_current_loading_job() {
+        let loading = LiveTextState::Loading { session: 7, revision: 12 };
+        assert!(loading.is_loading() && loading.matches_job(7, 12));
+        assert!(!loading.matches_job(6, 12));
+        assert!(!loading.matches_job(7, 11));
+        assert!(LiveTextState::Idle.is_idle());
+        assert!(!LiveTextState::Idle.matches_job(7, 12));
+        assert!(!LiveTextState::Failed.matches_job(7, 12));
+    }
+
+    #[test]
     fn y_index_hits_lines_and_handles_degraded_output() {
         let sel = Area {
             x: 10,
@@ -1136,22 +1071,30 @@ mod tests {
             ],
             geometry_degraded: false,
         };
-        let (_, _, lines, degraded, _, y_index, max_bottom) =
-            LiveTextSession::build_core(sel, output, Vec::new(), |t, _| estimate_norm_x(t));
+        let (full_text, lines, degraded, y_index, max_bottom) =
+            LiveTextSession::build_core(sel, output, estimate_norm_x);
         assert!(!degraded);
         assert_eq!(lines.len(), 2);
-        let mut session = LiveTextSession {
+        let session = LiveTextSession {
             selection: sel,
-            full_text: "A\nB".into(),
+            full_text,
             lines,
-            geometry_degraded: false,
-            png: Vec::new(),
+            geometry_degraded: degraded,
+            png: vec![1, 2, 3],
+            #[cfg(windows)]
+            base: unsafe { Surface::new(sel.w, sel.h).unwrap() },
             selection_range: None,
             dragging: false,
             painted_bounds: None,
             y_index,
             max_bottom,
         };
+        let mut state = LiveTextState::Ready(Box::new(session));
+        assert!(state.is_ready());
+        assert_eq!(state.session().unwrap().png, [1, 2, 3]);
+        let session = state.session_mut().unwrap();
+        assert!(session.selection == sel && !session.geometry_degraded);
+        assert_eq!(session.full_text, "A\nB");
         assert_eq!(session.hit_line((40, 40)), Some(0));
         assert_eq!(session.hit_line((40, 80)), Some(1));
         assert_eq!(session.hit_line((300, 40)), None);
@@ -1164,7 +1107,14 @@ mod tests {
         });
         assert_eq!(session.selected_text().as_deref(), Some("A"));
         assert!(session.damage_for_current().is_some());
+        assert!(session.damage_for_current().is_none());
+        assert!(session.extend_selection((200, 80)).is_some());
+        assert!(session.extend_selection((201, 80)).is_none());
+        session.selection_range.as_mut().unwrap().focus = TextPos { line: 1, char_idx: 2 };
+        assert_eq!(session.highlight_rects().count(), 2);
+        assert_eq!(session.selected_text().as_deref(), Some("Alpha\nBe"));
         assert!(session.clear_selection().is_some());
+        assert_eq!(session.highlight_rects().count(), 0);
         assert!(session.selected_text().is_none());
 
         let degraded_out = OcrOutput {
@@ -1172,10 +1122,8 @@ mod tests {
             lines: Vec::new(),
             geometry_degraded: true,
         };
-        let (_, full_text, lines, degraded, _, _, _) =
-            LiveTextSession::build_core(sel, degraded_out, Vec::new(), |t, _| {
-                estimate_norm_x(t)
-            });
+        let (full_text, lines, degraded, _, _) =
+            LiveTextSession::build_core(sel, degraded_out, estimate_norm_x);
         assert!(degraded);
         assert_eq!(full_text, "仅全文");
         assert!(lines.is_empty());

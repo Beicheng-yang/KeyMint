@@ -516,10 +516,9 @@ where
     // 所有克隆共享一次启动资格，包括失败或已取消的启动。
     cancel.claim()?;
     validate_output_target(&request.output, &request.assets)?;
-    let worker_cancel = cancel.clone();
     let join = thread::Builder::new()
         .name("keymint-quickclip-export".to_string())
-        .spawn(move || run_export(request, &worker_cancel, open_session, backend, progress))
+        .spawn(move || run_export(request, &cancel, open_session, backend, progress))
         .map_err(ExportError::ThreadStart)?;
     Ok(ExportHandle { join })
 }

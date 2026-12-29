@@ -45,18 +45,14 @@ impl Overlay {
             sh,
             SRCCOPY,
         );
-        let pen = CreatePen(PS_SOLID, 1, mica::SECONDARY);
-        let old = SelectObject(dc, pen);
+        let old = SelectObject(dc, self.lens_pens[0]);
         for i in 0..=11 {
             MoveToEx(dc, gx + i * cell, gy, null_mut());
             LineTo(dc, gx + i * cell, gy + side);
             MoveToEx(dc, gx, gy + i * cell, null_mut());
             LineTo(dc, gx + side, gy + i * cell);
         }
-        SelectObject(dc, old);
-        DeleteObject(pen);
-        let outline = CreatePen(PS_SOLID, self.u(2), TEAL);
-        let old = SelectObject(dc, outline);
+        SelectObject(dc, self.lens_pens[1]);
         let brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
         let (left, top) = (gx + 5 * cell, gy + 5 * cell);
         let (right, bottom) = (left + cell, top + cell);
@@ -74,7 +70,6 @@ impl Overlay {
         }
         SelectObject(dc, brush);
         SelectObject(dc, old);
-        DeleteObject(outline);
         let c = self.sample(self.pointer);
         let line = Area {
             x,

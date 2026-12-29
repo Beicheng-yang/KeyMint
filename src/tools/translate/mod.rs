@@ -21,7 +21,7 @@ pub(crate) use window::{busy, close_all, handle_message, open_image, open_pendin
 
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(windows)]
 pub(crate) struct Output {
     pub lines: Vec<String>,
     pub engine: String,

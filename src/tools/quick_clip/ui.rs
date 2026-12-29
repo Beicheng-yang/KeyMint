@@ -1326,19 +1326,18 @@ impl AppState {
     }
 
     fn do_trim_edge(&mut self, side: TrimSide) {
-        let Some(seg) = self.timeline.selected_segment().cloned() else {
+        let Some(id) = self.timeline.selected_id() else {
             return;
         };
         let Some(loc) = self.timeline.locate(self.timeline.playhead()) else {
             self.set_status("播放头需位于所选片段内部。");
             return;
         };
-        if loc.segment.id != seg.id {
+        if loc.segment.id != id {
             self.set_status("播放头需位于所选片段内部。");
             return;
         }
-        let target = loc.source_time.clone();
-        match self.timeline.trim_drag(seg.id, side, target) {
+        match self.timeline.trim_drag(id, side, loc.source_time) {
             Ok(()) => {
                 self.sync_preview_plan();
                 self.set_status(if side == TrimSide::In {
@@ -1479,16 +1478,15 @@ impl AppState {
             self.set_status("当前无可用画面可截帧。");
             return;
         };
-        let seg = loc.segment.clone();
-        let source_time = loc.source_time.clone();
+        let seg = loc.segment;
         let mut sess = AssetSession::new(Arc::clone(&self.assets));
         let mut raw = BgraFrame::default();
-        if let Err(err) = sess.frame_at(seg.source.id(), &source_time, &mut raw) {
+        if let Err(err) = sess.frame_at(seg.source.id(), &loc.source_time, &mut raw) {
             self.set_error(format!("截帧解码失败：{err}"));
             return;
         }
         let canvas = Canvas::new(raw.width.min(1920), raw.height.min(1080)).unwrap_or(EXPORT_CANVAS);
-        match render_frame(&raw, &seg, canvas) {
+        match render_frame(&raw, seg, canvas) {
             Ok(rendered) => {
                 let thumb = downscale_bgra(&rendered.frame, 60, 34);
                 self.captured.insert(
@@ -1550,7 +1548,7 @@ impl AppState {
         };
         match ActiveExport::start(
             self.hwnd,
-            self.timeline_clone(),
+            self.timeline.without_history(),
             Arc::clone(&self.assets),
             path,
             settings,
@@ -1565,27 +1563,6 @@ impl AppState {
                 self.set_error(format!("无法启动导出：{err}"));
             }
         }
-    }
-
-    fn timeline_clone(&self) -> Timeline {
-        let mut copy = Timeline::new();
-        for seg in self.timeline.segments() {
-            if let Ok(id) = copy.append(
-                seg.source.clone(),
-                seg.src_in.clone(),
-                seg.src_out.clone(),
-                seg.speed.clone(),
-            ) {
-                let _ = copy.select(id);
-                if seg.crop.is_some() {
-                    let _ = copy.set_crop(seg.crop);
-                }
-                for m in &seg.mosaic {
-                    let _ = copy.add_mosaic(*m);
-                }
-            }
-        }
-        copy
     }
 
     fn open_speed_pop(&mut self) {

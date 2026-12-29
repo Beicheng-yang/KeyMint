@@ -1063,6 +1063,19 @@ impl Timeline {
         self.total.clone()
     }
 
+    /// 导出线程只需当前时间轴，避免逐段重放编辑、反复生成撤销快照。
+    pub fn without_history(&self) -> Self {
+        Self {
+            segments: self.segments.clone(),
+            selected: self.selected,
+            playhead: self.playhead.clone(),
+            next_id: self.next_id,
+            spans: self.spans.clone(),
+            total: self.total.clone(),
+            ..Self::new()
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             segments: self.segments.clone(),
@@ -1233,7 +1246,7 @@ impl Timeline {
             let located = self
                 .locate(&self.playhead)
                 .ok_or(TimelineError::PlayheadOutsideSelection)?;
-            (located.index, located.source_time.clone())
+            (located.index, located.source_time)
         };
         if locate_index != segment_index {
             return Err(TimelineError::PlayheadOutsideSelection);
@@ -1646,6 +1659,22 @@ mod tests {
 
     fn vfr_pts_ptr(source: &Source) -> *const [Rational] {
         Arc::as_ptr(vfr_pts(source))
+    }
+
+    #[test]
+    fn export_copy_freezes_effects_and_spans_without_history() {
+        let mut timeline = Timeline::new();
+        timeline.append(cfr_source(5), r(0, 1), r(4, 1), r(3, 2)).unwrap();
+        let area = NormRect::new(0.1, 0.2, 0.5, 0.5).unwrap();
+        timeline.set_crop(Some(area)).unwrap();
+        timeline.add_mosaic(area).unwrap();
+        let copy = timeline.without_history();
+        assert_eq!(copy.snapshot(), timeline.snapshot());
+        assert_eq!(copy.spans(), timeline.spans());
+        assert_eq!(copy.total(), timeline.total());
+        assert_eq!((copy.undo_len(), copy.redo_len()), (0, 0));
+        timeline.delete().unwrap();
+        assert_eq!(copy.segments()[0].mosaic, [area]);
     }
 
     const MEM_CHILD_ENV: &str = "TIMELINE_MEM_CHILD";

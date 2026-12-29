@@ -12,7 +12,7 @@ use std::{
     os::windows::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
-    sync::{mpsc, Mutex},
+    sync::{mpsc, Arc, Mutex},
 };
 #[cfg(windows)]
 pub(crate) mod copy_selection;
@@ -29,17 +29,7 @@ pub(crate) fn busy() -> bool {
     ENGINE.try_lock().map_or(true, |engine| *engine) || unsafe { result_window::has_copying() }
 }
 
-pub(crate) fn editing() -> bool {
-    unsafe { result_window::has_editing() }
-}
-
-pub(crate) unsafe fn handle_dialog_message(msg: &MSG) -> bool {
-    result_window::handle_dialog_message(msg)
-}
-
-pub(crate) unsafe fn close_all() {
-    result_window::close_all();
-}
+pub(crate) use result_window::{close_all, handle_dialog_message, has_editing as editing};
 
 pub(crate) struct EngineUse(());
 impl EngineUse {
@@ -55,7 +45,7 @@ impl EngineUse {
     /// 在工作线程执行识字。长图使用截图工具生成的非交错 RGB PNG。
     pub(crate) fn recognize(
         &mut self,
-        png: Vec<u8>,
+        png: &[u8],
         long: bool,
     ) -> std::result::Result<OcrOutput, OcrError> {
         recognize_image(png, long).map_err(OcrError::Engine)?.require_text()
@@ -189,7 +179,7 @@ impl Drop for CaptureWorkspace {
     }
 }
 
-fn recognize(engine: &Path, image: Vec<u8>, long: bool) -> Result<OcrOutput> {
+fn recognize(engine: &Path, image: &[u8], long: bool) -> Result<OcrOutput> {
     let elevated = unsafe { crate::app::security::elevated()? };
     if elevated && !cfg!(feature = "bundled-ocr") {
         return Err("管理员模式仅支持内置 OCR 组件。".into());
@@ -227,11 +217,11 @@ fn recognize(engine: &Path, image: Vec<u8>, long: bool) -> Result<OcrOutput> {
     }
     let executable = engine.join("RapidOcrOnnx.exe");
     if long {
-        recognize_strips(&image, &work_dir.join("capture.png"), |area| {
+        recognize_strips(image, &work_dir.join("capture.png"), |area| {
             recognize_file(&executable, work_dir, area, elevated)
         })
     } else {
-        let mut decoder = png::Decoder::new(image.as_slice());
+        let mut decoder = png::Decoder::new(image);
         let info = decoder.read_header_info().map_err(|e| e.to_string())?;
         let area = ImageArea {
             width: info.width,
@@ -303,12 +293,15 @@ fn recognize_file(
 }
 
 pub(crate) type OcrReply = std::result::Result<OcrOutput, OcrError>;
-pub(crate) type PendingOcr = (u64, u64, Vec<u8>, OcrReply);
+pub(crate) struct PendingOcr {
+    pub png: Arc<Vec<u8>>,
+    pub rx: mpsc::Receiver<OcrReply>,
+}
 
 type Reply = Result<String>;
 
 #[cfg(not(feature = "bundled-ocr"))]
-fn recognize_image(png: Vec<u8>, long: bool) -> Result<OcrOutput> {
+fn recognize_image(png: &[u8], long: bool) -> Result<OcrOutput> {
     let engine = sidecar_path()?;
     if !engine.join("RapidOcrOnnx.exe").is_file() {
         return Err("找不到 OCR 组件。请解压整个压缩包，并保留 EXE 旁的 ocr 文件夹。".into());
@@ -317,7 +310,7 @@ fn recognize_image(png: Vec<u8>, long: bool) -> Result<OcrOutput> {
 }
 
 #[cfg(feature = "bundled-ocr")]
-fn recognize_image(png: Vec<u8>, long: bool) -> Result<OcrOutput> {
+fn recognize_image(png: &[u8], long: bool) -> Result<OcrOutput> {
     bundle::with_engine(|engine| recognize(engine, png, long))
 }
 
@@ -325,10 +318,10 @@ fn recognize_image(png: Vec<u8>, long: bool) -> Result<OcrOutput> {
 pub(crate) unsafe fn show_text(
     hwnd: HWND,
     monitor: HMONITOR,
-    png: Vec<u8>,
+    png: &[u8],
     text: String,
 ) -> Result<()> {
-    let preview = preview::Preview::from_png(&png)?;
+    let preview = preview::Preview::from_png(png)?;
     let (tx, rx) = mpsc::channel();
     let _ = tx.send(Ok(text));
     result_window::show(hwnd, monitor, preview, rx)
@@ -336,16 +329,12 @@ pub(crate) unsafe fn show_text(
 
 // 接收截图工具生成的非交错 RGB PNG。
 pub(crate) unsafe fn show_long(hwnd: HWND, png: Vec<u8>) -> Result<()> {
-    show_image(hwnd, null_mut(), png, true)
-}
-
-unsafe fn show_image(hwnd: HWND, monitor: HMONITOR, png: Vec<u8>, long: bool) -> Result<()> {
     let preview = preview::Preview::from_png(&png)?;
     let mut engine = EngineUse::begin()?;
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .spawn(move || {
-            let reply = match engine.recognize(png, long) {
+            let reply = match engine.recognize(&png, true) {
                 Ok(output) => Ok(output.full_text),
                 Err(OcrError::NoText) => Ok(String::new()),
                 Err(OcrError::Engine(error)) => Err(error),
@@ -354,5 +343,5 @@ unsafe fn show_image(hwnd: HWND, monitor: HMONITOR, png: Vec<u8>, long: bool) ->
             let _ = tx.send(reply);
         })
         .map_err(|e| e.to_string())?;
-    result_window::show(hwnd, monitor, preview, rx)
+    result_window::show(hwnd, null_mut(), preview, rx)
 }

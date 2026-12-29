@@ -15,7 +15,7 @@ use crate::core::gfx::Area;
 use marks::Tool as DrawTool;
 #[cfg(all(test, not(windows)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DrawTool {
+pub(super) enum DrawTool {
     Select,
     Rect,
     Arrow,
@@ -34,11 +34,6 @@ enum Mode {
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
-#[cfg(all(test, not(windows)))]
-const INK: u32 = rgb(27, 31, 36);
-#[cfg(all(test, not(windows)))]
-const WHITE: u32 = rgb(255, 255, 255);
-
 #[derive(Clone, Copy, PartialEq)]
 #[cfg_attr(test, derive(Debug))]
 pub enum Button {
@@ -223,7 +218,21 @@ struct Layout {
     dividers: Vec<Area>,
 }
 #[cfg(windows)]
+pub(super) struct CachedLayout {
+    key: (Area, Area, f64, DrawTool, bool),
+    layout: Layout,
+}
+
+#[cfg(windows)]
 impl Overlay {
+    // 悬停只改变绘制样式，命中测试和重绘共用几何布局。
+    fn ensure_toolbar(&mut self, a: Area) {
+        let key = (a, self.monitor, self.scale, self.tool, self.live_text.is_ready());
+        if self.toolbar_cache.as_ref().is_none_or(|cached| cached.key != key) {
+            self.toolbar_cache = Some(CachedLayout { key, layout: self.toolbar(a) });
+        }
+    }
+
     fn live_toolbar(&self, a: Area) -> Layout {
         let (row, items, dividers) = build_live_row(self.monitor, a, self.scale);
         Layout {
@@ -317,8 +326,9 @@ impl Overlay {
             dividers,
         }
     }
-    pub fn hit(&self, a: Area, p: (i32, i32)) -> Option<Button> {
-        let layout = self.toolbar(a);
+    pub fn hit(&mut self, a: Area, p: (i32, i32)) -> Option<Button> {
+        self.ensure_toolbar(a);
+        let layout = &self.toolbar_cache.as_ref().unwrap().layout;
         layout
             .items
             .iter()
@@ -326,22 +336,23 @@ impl Overlay {
             .map(|(b, _)| *b)
             .or_else(|| layout.rows.iter().any(|r| r.contains(p)).then_some(Panel))
     }
-    pub unsafe fn draw_toolbar(&self, dc: HDC, a: Area) {
-        let layout = self.toolbar(a);
+    pub unsafe fn draw_toolbar(&mut self, dc: HDC, a: Area) {
+        self.ensure_toolbar(a);
+        let layout = &self.toolbar_cache.as_ref().unwrap().layout;
         let frame = &self.frame;
         let top = layout.rows[0].y;
         let last = layout.rows.last().unwrap();
         let bottom = last.y + last.h;
-        for r in layout.rows {
+        for &r in &layout.rows {
             frame.shadow(r, self.u(12));
             frost(frame, r, self.u(12), self.u(7));
             frame.rounded(r, self.u(12), PANEL, 0., Some((EDGE, 1.)));
         }
-        for r in layout.dividers {
+        for &r in &layout.dividers {
             frame.rounded(r, 0, EDGE, 1., None);
         }
         let mut tip = None;
-        for (b, r) in layout.items {
+        for &(b, r) in &layout.items {
             let active = match b {
                 Tool(t) => self.tool == t,
                 Size(i) => self.size == i,
@@ -745,6 +756,17 @@ mod tests {
         assert_eq!(CLOSE_RED, rgb(0xE5, 0x48, 0x4D));
         assert_eq!(hint(Close, Mode::Capture), Some("退出截图 (Esc)"));
         assert_eq!(hint(Close, Mode::Ocr), Some("退出截图 (Esc)"));
+    }
+
+    #[test]
+    fn annotation_and_translation_hints_keep_separate_shortcuts() {
+        assert_eq!(hint(Tool(DrawTool::Text), Mode::Capture), Some("文字 (A)"));
+        assert_eq!(hint(Translate, Mode::Ocr), Some("翻译 (T)"));
+        assert_eq!(hint(Choose, Mode::Capture), Some("调色板"));
+        assert_eq!(hint(Pick, Mode::Capture), Some("吸管"));
+        for button in [Size(0), MosaicMode(true), Color(0), Panel] {
+            assert_eq!(hint(button, Mode::Capture), None);
+        }
     }
 
     #[test]
