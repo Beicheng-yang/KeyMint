@@ -1,4 +1,5 @@
 mod lens;
+mod live_text;
 mod marks;
 mod overlay;
 mod picker;

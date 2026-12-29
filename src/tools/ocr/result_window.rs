@@ -800,10 +800,44 @@ unsafe fn initialize(hwnd: HWND, cell: &RefCell<View>, monitor: HMONITOR) -> Res
     if let Some(error) = cell.borrow_mut().error.take() {
         return Err(error);
     }
-    if SetTimer(hwnd, POLL, 50, None) == 0 || SetTimer(hwnd, BUTTON_TIMER, 40, None) == 0 {
+    if let Ok(reply) = cell.borrow().result.try_recv() {
+        apply_reply(hwnd, cell, Ok(reply));
+    } else if SetTimer(hwnd, POLL, 50, None) == 0 {
+        return Err("无法启动 OCR 窗口计时器。".into());
+    }
+    if SetTimer(hwnd, BUTTON_TIMER, 40, None) == 0 {
         return Err("无法启动 OCR 窗口计时器。".into());
     }
     Ok(())
+}
+
+unsafe fn apply_reply(hwnd: HWND, cell: &RefCell<View>, reply: std::result::Result<Reply, mpsc::TryRecvError>) {
+    let (text, status) = match reply {
+        Ok(Ok(text)) if text.is_empty() => (String::new(), Some("未识别到文字".into())),
+        Ok(Ok(text)) => (text, None),
+        Ok(Err(err)) => (err, Some("识别失败".into())),
+        Err(mpsc::TryRecvError::Empty) => return,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            ("识字任务意外退出。".into(), Some("识别失败".into()))
+        }
+    };
+    KillTimer(hwnd, POLL);
+    let success = status.is_none();
+    cell.borrow_mut().status = if text.is_empty() { status } else { None };
+    if !text.is_empty() {
+        SetDlgItemTextW(
+            hwnd,
+            EDIT,
+            wide(&text.replace("\r\n", "\n").replace('\n', "\r\n")).as_ptr(),
+        );
+        ShowWindow(GetDlgItem(hwnd, EDIT), SW_SHOW);
+        if GetForegroundWindow() == hwnd {
+            SetFocus(GetDlgItem(hwnd, EDIT));
+        }
+    }
+    EnableWindow(GetDlgItem(hwnd, COPY), success as i32);
+    EnableWindow(GetDlgItem(hwnd, TOGGLE), success as i32);
+    InvalidateRect(hwnd, null(), 0);
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
@@ -1091,32 +1125,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         WM_TIMER if w == POLL => {
             let reply = cell.borrow().result.try_recv();
-            let (text, status) = match reply {
-                Ok(Ok(text)) if text.is_empty() => (String::new(), Some("未识别到文字".into())),
-                Ok(Ok(text)) => (text, None),
-                Ok(Err(err)) => (err, Some("识别失败".into())),
-                Err(mpsc::TryRecvError::Empty) => return 1,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    ("识字任务意外退出。".into(), Some("识别失败".into()))
-                }
-            };
-            KillTimer(hwnd, POLL);
-            let success = status.is_none();
-            cell.borrow_mut().status = if text.is_empty() { status } else { None };
-            if !text.is_empty() {
-                SetDlgItemTextW(
-                    hwnd,
-                    EDIT,
-                    wide(&text.replace("\r\n", "\n").replace('\n', "\r\n")).as_ptr(),
-                );
-                ShowWindow(GetDlgItem(hwnd, EDIT), SW_SHOW);
-                if GetForegroundWindow() == hwnd {
-                    SetFocus(GetDlgItem(hwnd, EDIT));
-                }
+            if matches!(reply, Err(mpsc::TryRecvError::Empty)) {
+                return 1;
             }
-            EnableWindow(GetDlgItem(hwnd, COPY), success as i32);
-            EnableWindow(GetDlgItem(hwnd, TOGGLE), success as i32);
-            InvalidateRect(hwnd, null(), 0);
+            apply_reply(hwnd, cell, reply);
             1
         }
         WM_TIMER if w == BUTTON_TIMER => {

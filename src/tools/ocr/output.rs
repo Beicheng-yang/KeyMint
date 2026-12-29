@@ -23,7 +23,6 @@ pub(crate) struct Rect {
 #[derive(Debug)]
 pub(crate) struct OcrLine {
     /// 左上、右上、右下、左下，使用原图像素坐标。
-    #[cfg_attr(not(test), expect(dead_code, reason = "供第二阶段定位截图原文"))]
     pub quad: [Point; 4],
     pub rect: Rect,
     pub text: String,

@@ -26,12 +26,17 @@ pub(super) enum Shortcut {
     Color,
     Undo,
     Text,
+    Translate,
     Pin,
     Ocr,
     Scroll,
     Enter,
     Copy,
     Save,
+}
+
+pub(super) fn is_repeat(lparam: isize) -> bool {
+    lparam & (1 << 30) != 0
 }
 
 pub(super) fn shortcut(key: u16, ctrl: bool, alt: bool, editor: bool) -> Option<Shortcut> {
@@ -42,9 +47,10 @@ pub(super) fn shortcut(key: u16, ctrl: bool, alt: bool, editor: bool) -> Option<
     Some(match (key, ctrl) {
         (VK_ESCAPE, _) => Cancel,
         (VK_RETURN, false) => Enter,
+        (0x41, false) => Text,
         (0x43, false) => Color,
         (0x5a, true) => Undo,
-        (0x54, false) => Text,
+        (0x54, false) => Translate,
         (0x50, false) => Pin,
         (0x52, false) => Ocr,
         (0x4c, false) => Scroll,
@@ -78,11 +84,27 @@ mod tests {
 
     #[test]
     fn filters_shortcuts_when_alt_or_editor_is_active() {
+        assert_eq!(shortcut(0x41, false, false, false), Some(Shortcut::Text));
+        assert_eq!(
+            shortcut(0x54, false, false, false),
+            Some(Shortcut::Translate)
+        );
         assert_eq!(shortcut(0x52, false, false, false), Some(Shortcut::Ocr));
         assert_eq!(shortcut(0x43, false, false, false), Some(Shortcut::Color));
         assert_eq!(shortcut(0x43, true, false, false), Some(Shortcut::Copy));
+        assert_eq!(shortcut(0x41, true, false, false), None);
+        assert_eq!(shortcut(0x54, true, false, false), None);
         assert_eq!(shortcut(0x52, true, false, false), None);
         assert_eq!(shortcut(0x52, false, true, false), None);
+        assert_eq!(shortcut(0x54, false, true, false), None);
         assert_eq!(shortcut(VK_ESCAPE, false, false, true), None);
+    }
+
+    #[test]
+    fn detects_auto_repeat_from_lparam() {
+        assert!(!is_repeat(0));
+        assert!(!is_repeat(1));
+        assert!(is_repeat(1 << 30));
+        assert!(is_repeat((1 << 30) | 1));
     }
 }

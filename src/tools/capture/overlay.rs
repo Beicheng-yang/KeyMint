@@ -1,10 +1,17 @@
 use super::{
     lens::{footprint, LensCache, LensLayout},
+    live_text::{
+        self, intersect_area, LiveTextSession, LiveTextState, TextSelection,
+    },
     save_name::{default_filename, CaptureKind},
     shortcuts::{self, Shortcut},
     *,
 };
 use crate::tools::clipboard::monitor::{self, CopyReply};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Input::Ime::HIMC;
 
@@ -76,6 +83,68 @@ unsafe fn activate(hwnd: HWND) -> bool {
 }
 
 pub(super) const COPY_TIMER: usize = 101;
+const NOTICE_TIMER: usize = 102;
+const OCR_ANIM_TIMER: usize = 103;
+const OCR_DONE: u32 = WM_APP + 101;
+
+type OcrThreadReply = (
+    u64,
+    u64,
+    Vec<u8>,
+    std::result::Result<ocr::output::OcrOutput, ocr::output::OcrError>,
+);
+
+enum PendingCopy {
+    Image(CopyReply),
+    Text(CopyReply, &'static str),
+}
+
+impl PendingCopy {
+    fn reply(&self) -> &CopyReply {
+        match self {
+            Self::Image(reply) | Self::Text(reply, _) => reply,
+        }
+    }
+}
+
+struct Cursors {
+    cross: HCURSOR,
+    hand: HCURSOR,
+    ibeam: HCURSOR,
+    arrow: HCURSOR,
+    size_ns: HCURSOR,
+    size_we: HCURSOR,
+    size_nwse: HCURSOR,
+    size_nesw: HCURSOR,
+}
+
+impl Cursors {
+    unsafe fn load() -> Self {
+        Self {
+            cross: LoadCursorW(null_mut(), IDC_CROSS),
+            hand: LoadCursorW(null_mut(), IDC_HAND),
+            ibeam: LoadCursorW(null_mut(), IDC_IBEAM),
+            arrow: LoadCursorW(null_mut(), IDC_ARROW),
+            size_ns: LoadCursorW(null_mut(), IDC_SIZENS),
+            size_we: LoadCursorW(null_mut(), IDC_SIZEWE),
+            size_nwse: LoadCursorW(null_mut(), IDC_SIZENWSE),
+            size_nesw: LoadCursorW(null_mut(), IDC_SIZENESW),
+        }
+    }
+
+    fn for_handle(&self, handle: Handle) -> HCURSOR {
+        let id = handle.cursor();
+        if id == IDC_SIZENS {
+            self.size_ns
+        } else if id == IDC_SIZEWE {
+            self.size_we
+        } else if id == IDC_SIZENWSE {
+            self.size_nwse
+        } else {
+            self.size_nesw
+        }
+    }
+}
 
 pub(super) unsafe fn copy_image(image: &Surface, a: Area) -> Result<CopyReply> {
     let head = header(a.w, a.h);
@@ -206,6 +275,9 @@ pub(super) struct Overlay {
     lens_backing: Surface,
     lens_cache: LensCache,
     pub(super) font: HFONT,
+    measure_dc: HDC,
+    measure_font: HFONT,
+    old_measure_font: HGDIOBJ,
     pub(super) monitor: Area,
     pub(super) scale: f64,
     pub(super) start: Option<(i32, i32)>,
@@ -222,10 +294,27 @@ pub(super) struct Overlay {
     pub(super) pointer_monitor: Area,
     pub(super) strokes: Vec<Stroke>,
     pub(super) draft: Option<Stroke>,
+    pub(super) live_text: LiveTextState,
+    ocr_session: u64,
+    selection_revision: u64,
+    ocr_rx: Option<mpsc::Receiver<OcrThreadReply>>,
+    notice: Option<(String, Option<Instant>)>,
+    loading_tick: u8,
+    cursors: Cursors,
+    current_cursor: HCURSOR,
 }
 impl Drop for Overlay {
     fn drop(&mut self) {
         unsafe {
+            if !self.measure_dc.is_null() {
+                if !self.old_measure_font.is_null() {
+                    SelectObject(self.measure_dc, self.old_measure_font);
+                }
+                DeleteDC(self.measure_dc);
+            }
+            if !self.measure_font.is_null() {
+                DeleteObject(self.measure_font);
+            }
             DeleteObject(self.font);
         }
     }
@@ -249,6 +338,278 @@ impl Overlay {
         InvalidateRect(hwnd, null(), 0);
     }
 
+    unsafe fn invalidate_area(&self, hwnd: HWND, a: Area) {
+        if a.w <= 0 || a.h <= 0 {
+            return;
+        }
+        let rect = RECT {
+            left: a.x,
+            top: a.y,
+            right: a.x + a.w,
+            bottom: a.y + a.h,
+        };
+        InvalidateRect(hwnd, &rect, 0);
+    }
+
+    unsafe fn set_cursor(&mut self, hwnd: HWND, cursor: HCURSOR) {
+        if self.current_cursor != cursor {
+            self.current_cursor = cursor;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cursor as isize);
+            SetCursor(cursor);
+        }
+    }
+
+    fn cursor_at(&self, p: (i32, i32), button: Option<Button>, handle: Option<Handle>) -> HCURSOR {
+        if !self.picking && button.is_some() {
+            self.cursors.hand
+        } else if let Some(handle) = handle {
+            self.cursors.for_handle(handle)
+        } else if let Some(session) = self.live_text.session() {
+            if session.dragging || session.hit_line(p).is_some() {
+                self.cursors.ibeam
+            } else {
+                self.cursors.arrow
+            }
+        } else {
+            self.cursors.cross
+        }
+    }
+
+    fn can_translate(&self) -> bool {
+        self.selection.is_some()
+            && !self.dragging
+            && self.start.is_none()
+            && self.draft.is_none()
+            && self.adjustment.is_none()
+            && self.editor.is_none()
+            && !self.picking
+            && !self.live_text.is_loading()
+    }
+
+    fn notice_text(&self) -> Option<String> {
+        if self.live_text.is_loading() {
+            let dots = match self.loading_tick % 4 {
+                0 => "",
+                1 => ".",
+                2 => "..",
+                _ => "...",
+            };
+            return Some(format!("正在识别文字{dots}"));
+        }
+        self.notice.as_ref().map(|(text, _)| text.clone())
+    }
+
+    unsafe fn notice_rect(&self, a: Area, text: &str) -> Area {
+        let mut measure: RECT = zeroed();
+        let wide_text = wide(text);
+        let old = SelectObject(self.frame.dc, self.font);
+        DrawTextW(
+            self.frame.dc,
+            wide_text.as_ptr(),
+            (wide_text.len() - 1) as i32,
+            &mut measure,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(self.frame.dc, old);
+        let m = self.monitor;
+        let w = (measure.right + self.u(28)).min(m.w).max(self.u(120));
+        let h = self.u(32);
+        let x = (a.x + (a.w - w) / 2).clamp(m.x, (m.x + m.w - w).max(m.x));
+        let y = if self.live_text.is_loading() {
+            (a.y + (a.h - h) / 2).clamp(m.y, (m.y + m.h - h).max(m.y))
+        } else {
+            (a.y + self.u(12)).clamp(m.y, (m.y + m.h - h).max(m.y))
+        };
+        Area { x, y, w, h }
+    }
+
+    unsafe fn draw_notice(&self, dc: HDC, a: Area) {
+        let Some(text) = self.notice_text() else {
+            return;
+        };
+        let pill = self.notice_rect(a, &text);
+        self.frame.card(pill, pill.h / 2);
+        label(dc, pill, &text, INK);
+    }
+
+    unsafe fn show_notice(&mut self, hwnd: HWND, text: impl Into<String>, duration_ms: Option<u32>) {
+        if let Some(a) = self.selection {
+            if let Some(old) = self.notice_text() {
+                self.invalidate_area(hwnd, live_text::expand_shadow(self.notice_rect(a, &old), self.u(10)));
+            }
+        }
+        let deadline = duration_ms.map(|ms| Instant::now() + Duration::from_millis(u64::from(ms)));
+        self.notice = Some((text.into(), deadline));
+        if let Some(ms) = duration_ms {
+            SetTimer(hwnd, NOTICE_TIMER, ms, None);
+        } else {
+            KillTimer(hwnd, NOTICE_TIMER);
+        }
+        if let Some(a) = self.selection {
+            if let Some(next) = self.notice_text() {
+                self.invalidate_area(hwnd, live_text::expand_shadow(self.notice_rect(a, &next), self.u(10)));
+            }
+        }
+    }
+
+    unsafe fn clear_notice(&mut self, hwnd: HWND) {
+        KillTimer(hwnd, NOTICE_TIMER);
+        if let (Some(a), Some(old)) = (self.selection, self.notice_text()) {
+            self.notice = None;
+            self.invalidate_area(hwnd, live_text::expand_shadow(self.notice_rect(a, &old), self.u(10)));
+        } else {
+            self.notice = None;
+        }
+    }
+
+    unsafe fn exit_live_text(&mut self, hwnd: HWND) {
+        KillTimer(hwnd, OCR_ANIM_TIMER);
+        self.ocr_session = self.ocr_session.wrapping_add(1);
+        self.ocr_rx = None;
+        self.live_text = LiveTextState::Idle;
+        self.loading_tick = 0;
+        if self.notice.as_ref().is_some_and(|(_, deadline)| deadline.is_none()) {
+            self.clear_notice(hwnd);
+        }
+        let button = self
+            .selection
+            .filter(|_| !self.dragging)
+            .and_then(|a| self.hit(a, self.pointer));
+        let handle = self
+            .selection
+            .filter(|_| !self.dragging && button.is_none() && !self.picking)
+            .and_then(|a| Handle::hit(a, self.pointer, self.scale));
+        let cursor = self.cursor_at(self.pointer, button, handle);
+        self.set_cursor(hwnd, cursor);
+        self.invalidate_all(hwnd);
+    }
+
+    unsafe fn bump_selection_revision(&mut self, hwnd: HWND) {
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        if !self.live_text.is_idle() {
+            self.exit_live_text(hwnd);
+        }
+    }
+
+    unsafe fn start_live_ocr(&mut self, hwnd: HWND, a: Area) {
+        if self.live_text.is_loading() {
+            return;
+        }
+        let mut png = Vec::new();
+        if let Err(err) = write_png(&mut png, &self.original, a) {
+            self.show_notice(hwnd, err, Some(2800));
+            return;
+        }
+        let mut engine = match ocr::EngineUse::begin() {
+            Ok(engine) => engine,
+            Err(err) => {
+                self.show_notice(hwnd, err, Some(2600));
+                return;
+            }
+        };
+        self.ocr_session = self.ocr_session.wrapping_add(1);
+        let session = self.ocr_session;
+        let revision = self.selection_revision;
+        let (tx, rx) = mpsc::channel();
+        let target_hwnd = hwnd as usize;
+        if let Err(err) = std::thread::Builder::new()
+            .name("keymint-live-ocr".into())
+            .spawn(move || {
+                let reply = engine.recognize(png.clone(), false);
+                drop(engine);
+                let _ = tx.send((session, revision, png, reply));
+                PostMessageW(target_hwnd as HWND, OCR_DONE, 0, 0);
+            })
+        {
+            self.show_notice(hwnd, format!("无法启动识字线程：{err}"), Some(2800));
+            return;
+        }
+        self.notice = None;
+        KillTimer(hwnd, NOTICE_TIMER);
+        self.ocr_rx = Some(rx);
+        self.live_text = LiveTextState::Loading { session, revision };
+        self.loading_tick = 0;
+        SetTimer(hwnd, OCR_ANIM_TIMER, 220, None);
+        self.invalidate_all(hwnd);
+    }
+
+    unsafe fn handle_ocr_done(&mut self, hwnd: HWND) {
+        let Some(rx) = self.ocr_rx.as_ref() else {
+            return;
+        };
+        let Ok((session, revision, png, reply)) = rx.try_recv() else {
+            return;
+        };
+        self.ocr_rx = None;
+        let still_valid = session == self.ocr_session
+            && revision == self.selection_revision
+            && matches!(
+                self.live_text,
+                LiveTextState::Loading {
+                    session: s,
+                    revision: r
+                } if s == session && r == revision
+            );
+        if !still_valid {
+            return;
+        }
+        KillTimer(hwnd, OCR_ANIM_TIMER);
+        let Some(sel) = self.selection else {
+            self.live_text = LiveTextState::Idle;
+            return;
+        };
+        match reply {
+            Ok(output) => {
+                match LiveTextSession::new(
+                    session,
+                    revision,
+                    sel,
+                    output,
+                    png,
+                    &self.original,
+                    self.measure_dc,
+                ) {
+                    Ok(sess) => {
+                        let degraded = sess.geometry_degraded;
+                        self.live_text = LiveTextState::Ready(Box::new(sess));
+                        if degraded {
+                            self.show_notice(
+                                hwnd,
+                                "未能定位文字位置 · Ctrl+C 复制全文或点「编辑全文」",
+                                None,
+                            );
+                        } else {
+                            self.clear_notice(hwnd);
+                        }
+                    }
+                    Err(err) => {
+                        self.live_text = LiveTextState::Failed;
+                        self.show_notice(hwnd, err, Some(3000));
+                    }
+                }
+            }
+            Err(ocr::output::OcrError::NoText) => {
+                self.live_text = LiveTextState::Failed;
+                self.show_notice(hwnd, "未识别到文字", Some(2200));
+            }
+            Err(ocr::output::OcrError::Engine(err)) => {
+                self.live_text = LiveTextState::Failed;
+                self.show_notice(hwnd, err, Some(3500));
+            }
+        }
+        let button = self
+            .selection
+            .filter(|_| !self.dragging)
+            .and_then(|a| self.hit(a, self.pointer));
+        let handle = self
+            .selection
+            .filter(|_| !self.dragging && button.is_none() && !self.picking)
+            .and_then(|a| Handle::hit(a, self.pointer, self.scale));
+        let cursor = self.cursor_at(self.pointer, button, handle);
+        self.set_cursor(hwnd, cursor);
+        self.invalidate_all(hwnd);
+    }
+
     unsafe fn update_hover(&mut self, hwnd: HWND, next: Option<Area>) {
         let changed = self.hover != next || self.monitor != self.pointer_monitor;
         self.hover = next;
@@ -269,7 +630,19 @@ impl Overlay {
         let dc = self.frame.dc;
         BitBlt(dc, 0, 0, self.frame.w, self.frame.h, self.shade.dc, 0, 0, SRCCOPY);
         if let Some(a) = self.selection.or(self.hover) {
-            self.compose(a);
+            if let LiveTextState::Ready(session) = &self.live_text {
+                session.paint_into(
+                    &self.frame,
+                    Area {
+                        x: 0,
+                        y: 0,
+                        w: self.frame.w,
+                        h: self.frame.h,
+                    },
+                );
+            } else {
+                self.compose(a);
+            }
             selection::draw(self, a);
             let m = self.monitor;
             let badge = Area {
@@ -282,6 +655,7 @@ impl Overlay {
             label(dc, badge, &format!("{} × {} px", a.w, a.h), INK);
             if !self.dragging && self.selection.is_some() {
                 self.draw_toolbar(dc, a);
+                self.draw_notice(dc, a);
             }
         }
         if self.selection.is_none() && self.start.is_none() {
@@ -304,29 +678,65 @@ impl Overlay {
         let of = SelectObject(dc, self.font);
         SetBkMode(dc, TRANSPARENT as _);
 
-        // 仅在未框选的静态悬停阶段复用底图。先还原旧位置再保存新位置，
-        // 即便两个放大镜区域重叠，也不会把旧阴影带进下一帧。
-        let restored = self.lens_cache.painted.take().is_some_and(|a| {
-            BitBlt(dc, a.x, a.y, a.w, a.h, self.lens_backing.dc, 0, 0, SRCCOPY) != 0
-        });
-        if !restored {
-            self.paint_background();
-        }
-        if self.lens_visible() {
-            let card = self.lens_layout.card(self.pointer, self.pointer_monitor);
-            if self.selection.is_none() && self.start.is_none() {
-                let a = footprint(card, self.frame.w, self.frame.h);
-                if BitBlt(self.lens_backing.dc, 0, 0, a.w, a.h, dc, a.x, a.y, SRCCOPY) != 0 {
-                    self.lens_cache.painted = Some(a);
+        let r = ps.rcPaint;
+        let clip = Area {
+            x: r.left,
+            y: r.top,
+            w: (r.right - r.left).max(0),
+            h: (r.bottom - r.top).max(0),
+        };
+        let fast_live = if let LiveTextState::Ready(session) = &self.live_text {
+            let inside = clip.w > 0
+                && clip.h > 0
+                && intersect_area(clip, session.selection) == Some(clip);
+            if inside {
+                session.paint_into(&self.frame, clip);
+                // 若局部脏矩形触及选区边缘或手柄，补画边框保证不撕裂。
+                let inner = mica::inset(session.selection, self.u(9));
+                if inner.w <= 0 || inner.h <= 0 || intersect_area(clip, inner) != Some(clip) {
+                    selection::draw(self, session.selection);
                 }
+                if let Some(text) = self.notice_text() {
+                    let pill = live_text::expand_shadow(
+                        self.notice_rect(session.selection, &text),
+                        self.u(10),
+                    );
+                    if intersect_area(clip, pill).is_some() {
+                        self.draw_notice(dc, session.selection);
+                    }
+                }
+                true
+            } else {
+                false
             }
-            self.lens(dc, card);
-        }
-        if let Some(editor) = &self.editor {
-            editor.draw_guide(dc);
+        } else {
+            false
+        };
+
+        if !fast_live {
+            // 仅在未框选的静态悬停阶段复用底图。先还原旧位置再保存新位置，
+            // 即便两个放大镜区域重叠，也不会把旧阴影带进下一帧。
+            let restored = self.lens_cache.painted.take().is_some_and(|a| {
+                BitBlt(dc, a.x, a.y, a.w, a.h, self.lens_backing.dc, 0, 0, SRCCOPY) != 0
+            });
+            if !restored {
+                self.paint_background();
+            }
+            if self.lens_visible() {
+                let card = self.lens_layout.card(self.pointer, self.pointer_monitor);
+                if self.selection.is_none() && self.start.is_none() {
+                    let a = footprint(card, self.frame.w, self.frame.h);
+                    if BitBlt(self.lens_backing.dc, 0, 0, a.w, a.h, dc, a.x, a.y, SRCCOPY) != 0 {
+                        self.lens_cache.painted = Some(a);
+                    }
+                }
+                self.lens(dc, card);
+            }
+            if let Some(editor) = &self.editor {
+                editor.draw_guide(dc);
+            }
         }
         SelectObject(dc, of);
-        let r = ps.rcPaint;
         BitBlt(
             target,
             r.left,
@@ -353,6 +763,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         SetBkColor(w as HDC, WHITE);
         return GetStockObject(WHITE_BRUSH) as isize;
     }
+    if msg == WM_SETCURSOR && (l as u32 & 0xFFFF) == HTCLIENT {
+        let cursor = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HCURSOR;
+        if !cursor.is_null() {
+            SetCursor(cursor);
+            return 1;
+        }
+    }
     if msg == WM_CLOSE {
         PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
         return 0;
@@ -377,6 +794,10 @@ pub(super) enum CaptureAction {
     Copy,
     Save,
     Ocr,
+    Translate,
+    CopyAll,
+    EditAll,
+    ExitLiveText,
     Pin,
     Scroll,
     Record,
@@ -422,8 +843,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
     }
     let instance = GetModuleHandleW(null());
     let class = wide("LumaSnap.Overlay");
-    let cross = LoadCursorW(null_mut(), IDC_CROSS);
-    let hand = LoadCursorW(null_mut(), IDC_HAND);
+    let cursors = Cursors::load();
     let wc = WNDCLASSW {
         lpfnWndProc: Some(procedure),
         hInstance: instance,
@@ -482,6 +902,13 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
         DestroyWindow(hwnd);
         return Err("无法创建截图字体。".into());
     }
+    let measure_dc = CreateCompatibleDC(null_mut());
+    let measure_font = live_text::create_measure_font(scale);
+    let old_measure_font = if !measure_dc.is_null() && !measure_font.is_null() {
+        SelectObject(measure_dc, measure_font)
+    } else {
+        null_mut()
+    };
     let mut cursor = zeroed();
     GetCursorPos(&mut cursor);
     let initial_sel = initial.and_then(|s| {
@@ -530,13 +957,24 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
         pointer_monitor: monitor_at(cursor, x, y, w, h),
         strokes: Vec::new(),
         draft: None,
+        live_text: LiveTextState::Idle,
+        ocr_session: 0,
+        selection_revision: 0,
+        ocr_rx: None,
+        notice: None,
+        loading_tick: 0,
+        current_cursor: null_mut(),
+        cursors,
+        measure_dc,
+        measure_font,
+        old_measure_font,
     };
     ime.disable(hwnd);
     ShowWindow(hwnd, SW_SHOW);
     activate(hwnd);
-    SetCursor(cross);
+    ui.set_cursor(hwnd, ui.cursors.cross);
     let mut msg: MSG = zeroed();
-    let mut copying: Option<CopyReply> = None;
+    let mut copying: Option<PendingCopy> = None;
     let mut outcome = CaptureOutcome::Done;
     let mut scrolling = None;
     loop {
@@ -547,16 +985,61 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
             }
             break;
         }
-        if msg.hwnd == hwnd && msg.message == WM_TIMER && msg.wParam == COPY_TIMER {
-            if let Some(result) = copying.as_ref().and_then(monitor::poll_copy) {
-                KillTimer(hwnd, COPY_TIMER);
-                copying = None;
-                match result {
-                    Ok(_) => break,
-                    Err(error) => show_error(hwnd, &error),
-                }
-            }
+        if msg.hwnd == hwnd && msg.message == OCR_DONE {
+            ui.handle_ocr_done(hwnd);
             continue;
+        }
+        if msg.hwnd == hwnd && msg.message == WM_TIMER {
+            match msg.wParam {
+                COPY_TIMER => {
+                    if let Some(result) = copying.as_ref().and_then(|c| monitor::poll_copy(c.reply())) {
+                        KillTimer(hwnd, COPY_TIMER);
+                        let pending = copying.take().unwrap();
+                        match (pending, result) {
+                            (PendingCopy::Image(_), Ok(_)) => break,
+                            (PendingCopy::Text(_, label), Ok(_)) => {
+                                ui.show_notice(hwnd, label, Some(1800));
+                            }
+                            (_, Err(error)) => show_error(hwnd, &error),
+                        }
+                    }
+                    continue;
+                }
+                NOTICE_TIMER => {
+                    if ui
+                        .notice
+                        .as_ref()
+                        .and_then(|(_, d)| *d)
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        ui.clear_notice(hwnd);
+                    }
+                    continue;
+                }
+                OCR_ANIM_TIMER => {
+                    if ui.live_text.is_loading() {
+                        if let Some(a) = ui.selection {
+                            if let Some(old) = ui.notice_text() {
+                                ui.invalidate_area(
+                                    hwnd,
+                                    live_text::expand_shadow(ui.notice_rect(a, &old), ui.u(10)),
+                                );
+                            }
+                            ui.loading_tick = ui.loading_tick.wrapping_add(1);
+                            if let Some(next) = ui.notice_text() {
+                                ui.invalidate_area(
+                                    hwnd,
+                                    live_text::expand_shadow(ui.notice_rect(a, &next), ui.u(10)),
+                                );
+                            }
+                        }
+                    } else {
+                        KillTimer(hwnd, OCR_ANIM_TIMER);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
         }
         if copying.is_some()
             && msg.hwnd == hwnd
@@ -635,13 +1118,58 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
             }
             WM_LBUTTONDOWN if mode == Mode::Color => {
                 match begin_copy(hwnd, || picker::copy_hex(ui.sample(p))) {
-                    Ok(reply) => copying = Some(reply),
+                    Ok(reply) => copying = Some(PendingCopy::Image(reply)),
                     Err(err) => show_error(hwnd, &err),
                 }
                 continue;
             }
             WM_LBUTTONDOWN => {
-                if ui.picking {
+                if ui.live_text.is_ready() {
+                    if let Some(i) = button {
+                        if ui.editor.is_none() && GetFocus() != hwnd {
+                            activate(hwnd);
+                        }
+                        match i {
+                            Button::CopyAll => action = Some(CaptureAction::CopyAll),
+                            Button::EditAll => action = Some(CaptureAction::EditAll),
+                            Button::Translate => action = Some(CaptureAction::Translate),
+                            Button::ExitLiveText => action = Some(CaptureAction::ExitLiveText),
+                            _ => {}
+                        }
+                    } else if let (Some(a), Some(h)) = (ui.selection, handle) {
+                        ui.exit_live_text(hwnd);
+                        ui.adjustment = Some((a, p, Some(h)));
+                        SetCapture(hwnd);
+                    } else if ui.selection.is_some_and(|a| a.contains(p)) {
+                        let damage = if let Some(session) = ui.live_text.session_mut() {
+                            if let Some(line_idx) = session.hit_line(p) {
+                                let pos = live_text::TextPos {
+                                    line: line_idx,
+                                    char_idx: session.lines[line_idx].char_index_at_x(p.0),
+                                };
+                                session.selection_range = Some(TextSelection {
+                                    anchor: pos,
+                                    focus: pos,
+                                });
+                                session.dragging = true;
+                                SetCapture(hwnd);
+                                session.damage_for_current()
+                            } else {
+                                session.clear_selection()
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(damage) = damage {
+                            ui.invalidate_area(hwnd, damage);
+                        }
+                        let cursor = ui.cursor_at(p, None, None);
+                        ui.set_cursor(hwnd, cursor);
+                        continue;
+                    } else {
+                        continue;
+                    }
+                } else if ui.picking {
                     ui.color = ui.sample(p);
                     ui.picking = false;
                     if ui.tool == Tool::Select {
@@ -667,6 +1195,10 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                         Button::Scroll => action = Some(CaptureAction::Scroll),
                         Button::Record => action = Some(CaptureAction::Record),
                         Button::Ocr => action = Some(CaptureAction::Ocr),
+                        Button::Translate => action = Some(CaptureAction::Translate),
+                        Button::CopyAll => action = Some(CaptureAction::CopyAll),
+                        Button::EditAll => action = Some(CaptureAction::EditAll),
+                        Button::ExitLiveText => action = Some(CaptureAction::ExitLiveText),
                         Button::Panel => {}
                     }
                 } else if let Some(a) = ui
@@ -717,6 +1249,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                         SetCapture(hwnd);
                     }
                 } else {
+                    ui.bump_selection_revision(hwnd);
                     ui.strokes.clear();
                     ui.start = Some(p);
                     ui.selection = None;
@@ -727,6 +1260,32 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                 }
             }
             WM_MOUSEMOVE | WM_LBUTTONUP => {
+                if ui.live_text.session().is_some_and(|s| s.dragging) {
+                    let (damage, finished) = if let Some(session) = ui.live_text.session_mut() {
+                        if let (Some(anchor), Some(focus)) = (
+                            session.selection_range.map(|r| r.anchor),
+                            session.nearest_caret(p),
+                        ) {
+                            session.selection_range = Some(TextSelection { anchor, focus });
+                        }
+                        let ended = msg.message == WM_LBUTTONUP;
+                        if ended {
+                            session.dragging = false;
+                        }
+                        (session.damage_for_current(), ended)
+                    } else {
+                        (None, false)
+                    };
+                    if finished {
+                        ReleaseCapture();
+                    }
+                    if let Some(damage) = damage {
+                        ui.invalidate_area(hwnd, damage);
+                    }
+                    let cursor = ui.cursor_at(p, button, handle);
+                    ui.set_cursor(hwnd, cursor);
+                    continue;
+                }
                 if msg.message == WM_LBUTTONUP
                     && (ui.start.is_some() || ui.adjustment.is_some())
                     && ui.editor.is_none() && GetFocus() != hwnd
@@ -744,7 +1303,10 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                             ..a
                         }
                     };
-                    ui.selection = Some(next);
+                    if ui.selection != Some(next) {
+                        ui.bump_selection_revision(hwnd);
+                        ui.selection = Some(next);
+                    }
                     ui.monitor = ui.pointer_monitor;
                     ui.dragging = msg.message != WM_LBUTTONUP;
                     if !ui.dragging {
@@ -781,13 +1343,8 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                         ReleaseCapture();
                     }
                 } else {
-                    SetCursor(if !ui.picking && button.is_some() {
-                        hand
-                    } else if let Some(handle) = handle {
-                        LoadCursorW(null_mut(), handle.cursor())
-                    } else {
-                        cross
-                    });
+                    let cursor = ui.cursor_at(p, button, handle);
+                    ui.set_cursor(hwnd, cursor);
                     if ui.selection.is_none() {
                         ui.update_hover(hwnd, window_at(p));
                     } else if ui.lens_visible()
@@ -798,27 +1355,96 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                     continue;
                 }
             }
-            WM_RBUTTONDOWN => break,
+            WM_RBUTTONDOWN => {
+                if ui.live_text.has_text_selection() {
+                    if let Some(damage) = ui.live_text.session_mut().and_then(|s| s.clear_selection()) {
+                        ui.invalidate_area(hwnd, damage);
+                    }
+                    continue;
+                }
+                if !ui.live_text.is_idle() {
+                    ui.exit_live_text(hwnd);
+                    continue;
+                }
+                break;
+            }
             WM_KEYDOWN => {
                 let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
                 let alt = GetKeyState(VK_MENU as i32) < 0;
-                match shortcuts::shortcut(ime.decode(hwnd, &msg), ctrl, alt, ui.editor.is_some()) {
-                    Some(Shortcut::Cancel) if ui.picking && mode != Mode::Color => ui.picking = false,
+                let key = ime.decode(hwnd, &msg);
+                let repeat = shortcuts::is_repeat(msg.lParam);
+                match shortcuts::shortcut(key, ctrl, alt, ui.editor.is_some()) {
+                    Some(Shortcut::Cancel) if ui.picking && mode != Mode::Color => {
+                        ui.picking = false
+                    }
+                    Some(Shortcut::Cancel) if ui.live_text.has_text_selection() => {
+                        if let Some(damage) =
+                            ui.live_text.session_mut().and_then(|s| s.clear_selection())
+                        {
+                            ui.invalidate_area(hwnd, damage);
+                        }
+                        continue;
+                    }
+                    Some(Shortcut::Cancel) if !ui.live_text.is_idle() => {
+                        ui.exit_live_text(hwnd);
+                        continue;
+                    }
                     Some(Shortcut::Cancel) => break,
+                    Some(Shortcut::Copy | Shortcut::Enter) if ui.live_text.is_ready() => {
+                        if let Some((notice, text)) =
+                            ui.live_text.session().map(|s| s.copy_payload())
+                        {
+                            let payload = wide(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
+                            match begin_copy(hwnd, || copy_text(&payload)) {
+                                Ok(reply) => copying = Some(PendingCopy::Text(reply, notice)),
+                                Err(error) => show_error(hwnd, &error),
+                            }
+                        }
+                        continue;
+                    }
+                    Some(Shortcut::Copy | Shortcut::Enter) if ui.live_text.is_loading() => continue,
+                    Some(Shortcut::Translate) if !repeat && ui.can_translate() => {
+                        action = Some(CaptureAction::Translate);
+                    }
                     Some(Shortcut::Color) if ui.lens_visible() => {
                         match begin_copy(hwnd, || picker::copy_hex(ui.sample(p))) {
-                            Ok(reply) => copying = Some(reply),
+                            Ok(reply) => copying = Some(PendingCopy::Image(reply)),
                             Err(error) => show_error(hwnd, &error),
                         }
                     }
-                    Some(Shortcut::Undo) if ui.draft.is_none() => { ui.strokes.pop(); }
-                    Some(Shortcut::Text) if !ui.picking => ui.tool = Tool::Text,
-                    Some(Shortcut::Pin) if !ui.picking => action = Some(CaptureAction::Pin),
-                    Some(Shortcut::Ocr) if !ui.picking => action = Some(CaptureAction::Ocr),
-                    Some(Shortcut::Scroll) if !ui.picking => action = Some(CaptureAction::Scroll),
-                    Some(Shortcut::Enter) if mode == Mode::Ocr => action = Some(CaptureAction::Ocr),
-                    Some(Shortcut::Enter | Shortcut::Copy) => action = Some(CaptureAction::Copy),
-                    Some(Shortcut::Save) => action = Some(CaptureAction::Save),
+                    Some(Shortcut::Undo) if ui.draft.is_none() && ui.live_text.is_idle() => {
+                        ui.strokes.pop();
+                    }
+                    Some(Shortcut::Text) if !ui.picking && ui.live_text.is_idle() => {
+                        ui.tool = Tool::Text
+                    }
+                    Some(Shortcut::Pin) if !ui.picking && ui.live_text.is_idle() => {
+                        action = Some(CaptureAction::Pin)
+                    }
+                    Some(Shortcut::Ocr)
+                        if !repeat
+                            && !ui.picking
+                            && !ui.live_text.is_loading()
+                            && !ui.live_text.is_ready() =>
+                    {
+                        action = Some(CaptureAction::Ocr)
+                    }
+                    Some(Shortcut::Scroll) if !ui.picking && ui.live_text.is_idle() => {
+                        action = Some(CaptureAction::Scroll)
+                    }
+                    Some(Shortcut::Enter)
+                        if mode == Mode::Ocr
+                            && !ui.live_text.is_loading()
+                            && !ui.live_text.is_ready() =>
+                    {
+                        action = Some(CaptureAction::Ocr)
+                    }
+                    Some(Shortcut::Enter | Shortcut::Copy) if ui.live_text.is_idle() => {
+                        action = Some(CaptureAction::Copy)
+                    }
+                    Some(Shortcut::Save) if ui.live_text.is_idle() => {
+                        action = Some(CaptureAction::Save)
+                    }
                     _ => continue,
                 }
             }
@@ -840,9 +1466,31 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                     break;
                 }
                 CaptureAction::Ocr => {
-                    let mut png = Vec::new();
-                    write_png(&mut png, &ui.original, a).and_then(|_| {
-                        // The overlay spans the virtual desktop, so use the selected region.
+                    ui.start_live_ocr(hwnd, a);
+                    Ok(false)
+                }
+                CaptureAction::Translate => {
+                    // 阶段 3 在此处接入按 T 翻译与译文覆盖逻辑。
+                    ui.show_notice(hwnd, "翻译功能即将支持", Some(2000));
+                    Ok(false)
+                }
+                CaptureAction::CopyAll => {
+                    if let Some(full) = ui.live_text.session().map(|s| s.full_text.clone()) {
+                        let payload = wide(&full.replace("\r\n", "\n").replace('\n', "\r\n"));
+                        begin_copy(hwnd, || copy_text(&payload)).map(|reply| {
+                            copying = Some(PendingCopy::Text(reply, "已复制全文"));
+                            false
+                        })
+                    } else {
+                        Ok(false)
+                    }
+                }
+                CaptureAction::EditAll => {
+                    if let Some((png, full)) = ui
+                        .live_text
+                        .session()
+                        .map(|s| (s.png.clone(), s.full_text.clone()))
+                    {
                         let rect = RECT {
                             left: x + a.x,
                             top: y + a.y,
@@ -850,13 +1498,17 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                             bottom: y + a.y + a.h,
                         };
                         let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-                        ShowWindow(hwnd, SW_HIDE);
-                        let result = ocr::show(hwnd, monitor, png).map(|_| true);
-                        if result.is_err() {
-                            ShowWindow(hwnd, SW_SHOW);
+                        match ocr::show_text(hwnd, monitor, png, full) {
+                            Ok(()) => Ok(true),
+                            Err(err) => Err(err),
                         }
-                        result
-                    })
+                    } else {
+                        Ok(false)
+                    }
+                }
+                CaptureAction::ExitLiveText => {
+                    ui.exit_live_text(hwnd);
+                    Ok(false)
                 }
                 CaptureAction::Record => {
                     outcome = CaptureOutcome::SwitchToRecord(Area {
@@ -873,7 +1525,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                     match action {
                         CaptureAction::Copy => {
                             begin_copy(hwnd, || copy_image(&ui.frame, a)).map(|reply| {
-                                copying = Some(reply);
+                                copying = Some(PendingCopy::Image(reply));
                                 false
                             })
                         }
@@ -884,7 +1536,17 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
             };
             match result {
                 Ok(true) => break,
-                Ok(false) => {}
+                Ok(false) => {
+                    if matches!(
+                        action,
+                        CaptureAction::Ocr
+                            | CaptureAction::Translate
+                            | CaptureAction::CopyAll
+                            | CaptureAction::ExitLiveText
+                    ) {
+                        continue;
+                    }
+                }
                 Err(e) => {
                     MessageBoxW(hwnd, wide(&e).as_ptr(), wide(TITLE).as_ptr(), MB_ICONERROR);
                 }

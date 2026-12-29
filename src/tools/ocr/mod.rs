@@ -315,8 +315,17 @@ fn recognize_image(png: Vec<u8>, long: bool) -> Result<OcrOutput> {
     bundle::with_engine(|engine| recognize(engine, png, long))
 }
 
-pub unsafe fn show(hwnd: HWND, monitor: HMONITOR, png: Vec<u8>) -> Result<()> {
-    show_image(hwnd, monitor, png, false)
+/// 打开原有非模态识字结果窗并直接展示已识别的全文与截图。
+pub(crate) unsafe fn show_text(
+    hwnd: HWND,
+    monitor: HMONITOR,
+    png: Vec<u8>,
+    text: String,
+) -> Result<()> {
+    let preview = preview::Preview::from_png(&png)?;
+    let (tx, rx) = mpsc::channel();
+    let _ = tx.send(Ok(text));
+    result_window::show(hwnd, monitor, preview, rx)
 }
 
 // 接收截图工具生成的非交错 RGB PNG。

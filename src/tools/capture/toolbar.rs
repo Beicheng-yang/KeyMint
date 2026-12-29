@@ -9,10 +9,14 @@ pub enum Button {
     Undo,
     Save,
     Ocr,
+    Translate,
     Pin,
     Scroll,
     Record,
     Copy,
+    CopyAll,
+    EditAll,
+    ExitLiveText,
     Size(usize),
     MosaicMode(bool),
     Color(u32),
@@ -31,7 +35,7 @@ const SWATCHES: [u32; 8] = [
     INK,
     WHITE,
 ];
-const TOP: [Button; 14] = [
+const TOP: [Button; 15] = [
     Tool(marks::Tool::Select),
     Tool(marks::Tool::Rect),
     Tool(marks::Tool::Arrow),
@@ -41,6 +45,7 @@ const TOP: [Button; 14] = [
     Tool(marks::Tool::Mosaic),
     Undo,
     Ocr,
+    Translate,
     Pin,
     Scroll,
     Record,
@@ -53,7 +58,63 @@ struct Layout {
     dividers: Vec<Area>,
 }
 impl Overlay {
+    fn live_toolbar(&self, a: Area) -> Layout {
+        let m = self.monitor;
+        let pad = self.u(4);
+        let h_btn = self.u(32);
+        let h = h_btn + 2 * pad;
+        let selection_gap = self.u(12);
+        let specs = [
+            (CopyAll, self.u(78)),
+            (EditAll, self.u(78)),
+            (Translate, self.u(82)),
+            (ExitLiveText, self.u(78)),
+        ];
+        let div_indices = [2, 3];
+        let raw_w: i32 = specs.iter().map(|(_, w)| *w).sum::<i32>() + 2 * pad + div_indices.len() as i32 * (2 * pad);
+        let x = (a.x + (a.w - raw_w) / 2).clamp(m.x, (m.x + m.w - raw_w).max(m.x));
+        let y = if a.y + a.h + selection_gap + h <= m.y + m.h {
+            a.y + a.h + selection_gap
+        } else if a.y - selection_gap - h >= m.y {
+            a.y - selection_gap - h
+        } else {
+            m.y + (m.h - h).max(0)
+        };
+        let mut items = Vec::with_capacity(specs.len());
+        let mut dividers = Vec::new();
+        let mut bx = x + pad;
+        for (i, (b, bw)) in specs.into_iter().enumerate() {
+            if div_indices.contains(&i) {
+                dividers.push(Area {
+                    x: bx + pad,
+                    y: y + 2 * pad,
+                    w: 1,
+                    h: h_btn - 2 * pad,
+                });
+                bx += 2 * pad;
+            }
+            items.push((
+                b,
+                Area {
+                    x: bx,
+                    y: y + pad,
+                    w: bw,
+                    h: h_btn,
+                },
+            ));
+            bx += bw;
+        }
+        Layout {
+            rows: vec![Area { x, y, w: raw_w, h }],
+            items,
+            dividers,
+        }
+    }
+
     fn toolbar(&self, a: Area) -> Layout {
+        if self.live_text.is_ready() {
+            return self.live_toolbar(a);
+        }
         let m = self.monitor;
         let pad = self.u(4);
         let step = self.u(35).min((m.w - 8 * pad) / TOP.len() as i32).max(1);
@@ -94,7 +155,7 @@ impl Overlay {
         let mut dividers = Vec::new();
         let mut bx = x + pad;
         for (i, b) in TOP.into_iter().enumerate() {
-            if [7, 8, 12].contains(&i) {
+            if [7, 8, 13].contains(&i) {
                 dividers.push(Area {
                     x: bx + pad,
                     y: y + 2 * pad,
@@ -235,6 +296,10 @@ impl Overlay {
                 h,
             };
             match b {
+                CopyAll => label(dc, r, "复制全文", TEAL),
+                EditAll => label(dc, r, "编辑全文", INK),
+                ExitLiveText => label(dc, r, "退出识字", INK),
+                Translate if self.live_text.is_ready() => label(dc, r, "翻译 (T)", SECONDARY),
                 MosaicMode(brush) => label(dc, r, if brush { "涂抹" } else { "框选" }, INK),
                 Size(i) if self.tool == marks::Tool::Text => {
                     label(dc, r, ["16", "24", "36"][i], INK)
@@ -264,7 +329,16 @@ impl Overlay {
                     let d = self
                         .u(if matches!(b, Choose | Pick) { 16 } else { 21 })
                         .min(r.w);
-                    draw_icon(frame, center(d, d), b, if b == Copy { TEAL } else { INK });
+                    draw_icon(
+                        frame,
+                        center(d, d),
+                        b,
+                        match b {
+                            Copy => TEAL,
+                            Translate => SECONDARY,
+                            _ => INK,
+                        },
+                    );
                 }
             }
             if hover {
@@ -309,17 +383,21 @@ fn hint(b: Button, mode: Mode) -> Option<&'static str> {
         Tool(T::Arrow) => "箭头",
         Tool(T::Line) => "直线",
         Tool(T::Pen) => "画笔",
-        Tool(T::Text) => "文字 (T)",
+        Tool(T::Text) => "文字 (A)",
         Tool(T::Mosaic) => "马赛克",
         Undo => "撤销 (Ctrl+Z)",
         Ocr if mode == Mode::Ocr => "识字 (R / Enter)",
         Ocr => "识字 (R)",
+        Translate => "翻译 (T)",
         Pin => "贴图 (P)",
         Scroll => "长截图 (L)",
         Record => "切换录屏",
         Save => "保存 (Ctrl+S)",
         Copy if mode == Mode::Ocr => "复制 (Ctrl+C)",
         Copy => "复制 (Ctrl+C / Enter)",
+        CopyAll => "复制全部识别文字 (Ctrl+C)",
+        EditAll => "打开非模态编辑窗口",
+        ExitLiveText => "返回普通选区 (Esc)",
         Choose => "调色板",
         Pick => "吸管",
         _ => return None,
@@ -375,6 +453,14 @@ unsafe fn draw_icon(frame: &Surface, r: Area, b: Button, color: u32) {
             &[(7., 9.), (17., 9.)],
             &[(7., 12.), (17., 12.)],
             &[(7., 15.), (14., 15.)],
+        ],
+        Translate => &[
+            &[(4., 6.), (13., 6.)],
+            &[(8.5, 3.), (8.5, 6.)],
+            &[(11.5, 6.), (8.5, 11.5), (5., 15.)],
+            &[(6., 9.), (10.5, 14.)],
+            &[(13., 20.), (16.5, 10.), (20., 20.)],
+            &[(14.2, 16.5), (18.8, 16.5)],
         ],
         Pin => &[
             &[

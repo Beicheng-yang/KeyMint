@@ -32,6 +32,9 @@ mod rules_test;
 #[path = "tools/capture/lens.rs"]
 mod capture_lens;
 #[cfg(all(test, not(windows)))]
+#[path = "tools/capture/live_text.rs"]
+mod capture_live_text;
+#[cfg(all(test, not(windows)))]
 #[path = "tools/capture/shortcuts.rs"]
 mod capture_shortcuts;
 #[cfg(all(test, not(windows)))]
