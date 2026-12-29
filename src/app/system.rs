@@ -128,6 +128,14 @@ pub unsafe fn folder(owner: HWND) -> Result<Option<String>> {
 }
 
 pub unsafe fn choose_path(owner: HWND, folder: bool) -> Result<Option<String>> {
+    choose_filtered(owner, folder, "应用程序 (*.exe)", "*.exe")
+}
+
+pub unsafe fn choose_zip(owner: HWND) -> Result<Option<String>> {
+    choose_filtered(owner, false, "离线翻译包 (*.zip)", "*.zip")
+}
+
+unsafe fn choose_filtered(owner: HWND, folder: bool, filter: &str, glob: &str) -> Result<Option<String>> {
     use windows::Win32::{
         Foundation::HWND as WinHwnd,
         System::Com::CoTaskMemFree,
@@ -147,8 +155,8 @@ pub unsafe fn choose_path(owner: HWND, folder: bool) -> Result<Option<String>> {
             };
         dialog.SetOptions(dialog.GetOptions()? | flags)?;
         if !folder {
-            let label = wide("应用程序 (*.exe)");
-            let pattern = wide("*.exe");
+            let label = wide(filter);
+            let pattern = wide(glob);
             dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
                 pszName: PCWSTR(label.as_ptr()),
                 pszSpec: PCWSTR(pattern.as_ptr()),

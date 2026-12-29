@@ -1,4 +1,4 @@
-use super::overlay::*;
+use super::{live_text::DisplayLayer, overlay::*};
 use super::*;
 use crate::stroke::Stroke;
 use mica::{inset, ACTIVE, EDGE, HOVER, SECONDARY};
@@ -10,6 +10,7 @@ pub enum Button {
     Save,
     Ocr,
     Translate,
+    Layer(DisplayLayer),
     Pin,
     Scroll,
     Record,
@@ -64,14 +65,19 @@ impl Overlay {
         let h_btn = self.u(32);
         let h = h_btn + 2 * pad;
         let selection_gap = self.u(12);
-        let specs = [
-            (CopyAll, self.u(78)),
-            (EditAll, self.u(78)),
-            (Translate, self.u(82)),
-            (ExitLiveText, self.u(78)),
-        ];
-        let div_indices = [2, 3];
-        let raw_w: i32 = specs.iter().map(|(_, w)| *w).sum::<i32>() + 2 * pad + div_indices.len() as i32 * (2 * pad);
+        let session = self.live_text.session().unwrap();
+        let a = session.card_area().unwrap_or(a);
+        let specs: &[(Button, i32)] = if session.show_translation {
+            &[
+                (CopyAll, 78), (EditAll, 78), (Layer(DisplayLayer::Translation), 54),
+                (Layer(DisplayLayer::Original), 54), (Layer(DisplayLayer::Bilingual), 54),
+                (ExitLiveText, 78),
+            ]
+        } else {
+            &[(CopyAll, 78), (EditAll, 78), (Translate, 82), (ExitLiveText, 78)]
+        };
+        let div_indices = [2, specs.len() - 1];
+        let raw_w = specs.iter().map(|&(_, w)| self.u(w)).sum::<i32>() + 6 * pad;
         let x = (a.x + (a.w - raw_w) / 2).clamp(m.x, (m.x + m.w - raw_w).max(m.x));
         let y = if a.y + a.h + selection_gap + h <= m.y + m.h {
             a.y + a.h + selection_gap
@@ -83,7 +89,8 @@ impl Overlay {
         let mut items = Vec::with_capacity(specs.len());
         let mut dividers = Vec::new();
         let mut bx = x + pad;
-        for (i, (b, bw)) in specs.into_iter().enumerate() {
+        for (i, &(b, width)) in specs.iter().enumerate() {
+            let bw = self.u(width);
             if div_indices.contains(&i) {
                 dividers.push(Area {
                     x: bx + pad,
@@ -262,6 +269,7 @@ impl Overlay {
                 MosaicMode(brush) => self.mosaic_brush == brush,
                 Color(c) => c == self.color,
                 Pick => self.picking,
+                Layer(layer) => self.live_text.session().is_some_and(|session| session.display_layer == layer),
                 _ => false,
             };
             let hover = r.contains(self.pointer);
@@ -296,6 +304,11 @@ impl Overlay {
                 h,
             };
             match b {
+                Layer(layer) => label(dc, r, match layer {
+                    DisplayLayer::Translation => "译文",
+                    DisplayLayer::Original => "原文",
+                    DisplayLayer::Bilingual => "双语",
+                }, INK),
                 CopyAll => label(dc, r, "复制全文", TEAL),
                 EditAll => label(dc, r, "编辑全文", INK),
                 ExitLiveText => label(dc, r, "退出识字", INK),
@@ -395,7 +408,7 @@ fn hint(b: Button, mode: Mode) -> Option<&'static str> {
         Save => "保存 (Ctrl+S)",
         Copy if mode == Mode::Ocr => "复制 (Ctrl+C)",
         Copy => "复制 (Ctrl+C / Enter)",
-        CopyAll => "复制全部识别文字 (Ctrl+C)",
+        CopyAll => "复制当前视图全文 (Ctrl+C)",
         EditAll => "打开非模态编辑窗口",
         ExitLiveText => "返回普通选区 (Esc)",
         Choose => "调色板",

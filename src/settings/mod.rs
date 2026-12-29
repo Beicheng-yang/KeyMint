@@ -1,6 +1,7 @@
 pub(crate) mod rules;
 pub(crate) mod rules_win;
 pub(crate) mod startup;
+mod translation;
 
 use crate::{
     app::{
@@ -37,13 +38,14 @@ use windows_sys::Win32::{
 
 const W: i32 = 720;
 const H: i32 = 520;
-const TITLES: [&str; 6] = [
+const TITLES: [&str; 7] = [
     "通用",
     "快捷键与键位",
     "截图与识字",
     "剪贴板",
     "保持唤醒",
     "录屏",
+    "翻译",
 ];
 const NAV: i32 = 100;
 const MINIMIZE: i32 = 110;
@@ -120,6 +122,7 @@ struct Settings {
     autorun: Cell<bool>,
     elevated: bool,
     rules: RefCell<rules_win::Rules>,
+    translation: RefCell<translation::State>,
     form: RefCell<Option<Form>>,
     backgrounds: RefCell<[Option<Background>; TITLES.len()]>,
     redraw_frozen: Cell<bool>,
@@ -563,6 +566,7 @@ impl Settings {
                     (644, 428, 36, 20),
                 );
             }
+            6 => self.layout_translation(&f),
             _ => unreachable!(),
         }
         if self.bound_to(hwnd) {
@@ -968,6 +972,7 @@ impl Settings {
                     result?;
                 }
             }
+            id if translation::handles(id) => self.translation_command(hwnd, id)?,
             OCR_CLEAR => {
                 ocr::clear_cache()?;
                 let form = self.form.borrow_mut().take();
@@ -1106,6 +1111,9 @@ impl Settings {
     }
 
     unsafe fn button_selected(&self, id: i32) -> bool {
+        if translation::is_mode(id) {
+            return self.translation_mode_selected(id);
+        }
         let cfg = &(*self.app).config;
         match id {
             AUTOSTART => self.autorun.get(),
@@ -1254,7 +1262,8 @@ impl Settings {
             2 => &[(89, 126)],
             3 => &[(85, 36), (125, 64), (193, 46), (243, 212)],
             4 => &[(85, 133), (230, 66)],
-            _ => &[(86, 66), (160, 50), (218, 76), (302, 76), (386, 70)],
+            5 => &[(86, 66), (160, 50), (218, 76), (302, 76), (386, 70)],
+            _ => &[(86, 55), (150, 155), (314, 132)],
         };
         for &(y, h) in cards {
             shape(
@@ -1293,6 +1302,7 @@ unsafe fn invalidate_button(hwnd: HWND, id: i32) {
 
 fn command_buttons(id: i32) -> std::ops::Range<i32> {
     match id {
+        id if translation::is_mode(id) => translation::MODES..translation::MODES + 3,
         AUTOSTART | RUN_ADMIN | EVERYTHING | SKIP | AWAKE_DISPLAY | REC_AUTO_COPY | REC_CURSOR_RIPPLE => id..id + 1,
         id if (TAB..TAB + 4).contains(&id) => TAB..TAB + 4,
         id if (DIRECT_MODS..DIRECT_MODS + 4).contains(&id) => DIRECT_MODS..DIRECT_MODS + 4,
@@ -1562,6 +1572,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
             }
             1
         }
+        WM_TIMER if w == translation::TIMER => {
+            s.poll_translation(hwnd);
+            1
+        }
         WM_TIMER if w == CLOCK => {
             s.update_awake(hwnd);
             s.update_clipboard(hwnd);
@@ -1569,6 +1583,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
             1
         }
         WM_DESTROY => {
+            s.close_translation(hwnd);
             KillTimer(hwnd, CLOCK);
             KillTimer(hwnd, HOVER);
             if s.record.take().is_some() {
@@ -1601,7 +1616,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
                     AUTOSTART | RUN_ADMIN | EVERYTHING | SKIP | AWAKE_DISPLAY | REC_AUTO_COPY | REC_CURSOR_RIPPLE
                 ) {
                     draw_switch(item, dpi, selected);
-                } else if (NAV..NAV + 6).contains(&id) {
+                } else if (NAV..NAV + TITLES.len() as i32).contains(&id) {
                     let index = (id - NAV) as usize;
                     let active = index == s.page.get();
                     let r = item.rcItem;
@@ -1641,6 +1656,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
                             icons::CLIP,
                             icons::CLOCK,
                             icons::RECORD,
+                            icons::OCR,
                         ][index];
                         icon(
                             &surface,
@@ -1674,6 +1690,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
                             || (CAPACITY..CAPACITY + 5).contains(&id)
                             || (AWAKE_DURATION..AWAKE_DURATION + 7).contains(&id)
                             || id == REC_START
+                            || translation::is_mode(id)
                             || (REC_FORMAT..REC_FORMAT + 2).contains(&id)
                             || (REC_FPS..REC_FPS + 3).contains(&id)
                             || (REC_COUNTDOWN..REC_COUNTDOWN + 3).contains(&id)
@@ -1945,6 +1962,7 @@ pub unsafe fn show(owner: HWND, app: *mut Resident, anchor: HWND, clipboard: boo
         autorun: Cell::new(false),
         elevated: security::elevated()?,
         rules: RefCell::new(rules_win::Rules::default()),
+        translation: RefCell::new(translation::State::default()),
         form: RefCell::new(None),
         backgrounds: RefCell::new(Default::default()),
         redraw_frozen: Cell::new(false),

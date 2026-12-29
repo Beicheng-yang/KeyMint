@@ -45,6 +45,9 @@ mod ocr_copy_selection;
 mod ocr_output;
 #[cfg(windows)]
 mod tools;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/translate/mod.rs"]
+mod translate_test;
 #[cfg(windows)]
 mod ui;
 #[path = "ui/shape.rs"]

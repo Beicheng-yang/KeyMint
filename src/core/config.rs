@@ -260,6 +260,73 @@ pub fn process_name(value: &str) -> Result<String> {
     Ok(name)
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq, Debug)]
+pub(crate) enum TranslateMode {
+    #[default]
+    OnlineFree,
+    OnlineCustom,
+    OfflineLocal,
+}
+
+impl TranslateMode {
+    #[cfg(windows)]
+    pub const ALL: [Self; 3] = [Self::OnlineFree, Self::OnlineCustom, Self::OfflineLocal];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::OnlineFree => "online_free",
+            Self::OnlineCustom => "online_custom",
+            Self::OfflineLocal => "offline_local",
+        }
+    }
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
+pub(crate) struct TranslateConfig {
+    pub mode: TranslateMode,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub package_url: String,
+}
+
+pub(crate) fn translate_url(value: &str) -> Result<url::Url> {
+    let url = url::Url::parse(value).map_err(|_| "翻译 URL 无效。")?;
+    if value.trim() != value || url.host().is_none() || !url.username().is_empty()
+        || url.password().is_some() || url.fragment().is_some()
+        || !(url.scheme() == "https" || (url.scheme() == "http"
+            && match url.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                Some(url::Host::Domain(host)) => host == "localhost",
+                None => false,
+            }))
+    {
+        return Err("翻译 URL 必须使用 HTTPS，本机回环服务可使用 HTTP。".into());
+    }
+    Ok(url)
+}
+
+impl TranslateConfig {
+    fn validate(&self) -> Result<()> {
+        if !self.base_url.is_empty() && translate_url(&self.base_url)?.query().is_some() {
+            return Err("自定义 API 基础地址不能包含查询参数。".into());
+        }
+        if !self.package_url.is_empty() && translate_url(&self.package_url)?.scheme() != "https" {
+            return Err("离线包下载地址必须使用 HTTPS。".into());
+        }
+        if !self.api_key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err("API 密钥必须是无空格的 ASCII 字符。".into());
+        }
+        if self.mode == TranslateMode::OnlineCustom
+            && (self.base_url.is_empty() || self.model.trim().is_empty())
+        {
+            return Err("请填写自定义 API 地址和模型。".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct Config {
     pub shortcut: Option<Shortcut>,
@@ -288,6 +355,7 @@ pub(crate) struct Config {
     pub record_countdown: u8,
     pub record_auto_copy: bool,
     pub record_cursor_ripple: bool,
+    pub translate: TranslateConfig,
 }
 
 #[cfg(windows)]
@@ -360,6 +428,7 @@ impl Default for Config {
             record_countdown: 3,
             record_auto_copy: true,
             record_cursor_ripple: true,
+            translate: TranslateConfig::default(),
         }
     }
 }
@@ -465,6 +534,18 @@ impl Config {
                 "version" => {}
                 "run_as_admin" if version == Some("5") => config.run_as_admin = flag()?,
                 "launch_everything" if version == Some("5") => config.launch_everything = flag()?,
+                "translate_mode" if version == Some("5") => {
+                    config.translate.mode = match value {
+                        "online_free" => TranslateMode::OnlineFree,
+                        "online_custom" => TranslateMode::OnlineCustom,
+                        "offline_local" => TranslateMode::OfflineLocal,
+                        _ => return Err("无效的翻译模式。".into()),
+                    };
+                }
+                "translate_base_url" if version == Some("5") => config.translate.base_url = value.into(),
+                "translate_api_key" if version == Some("5") => config.translate.api_key = value.into(),
+                "translate_model" if version == Some("5") => config.translate.model = value.into(),
+                "translate_package_url" if version == Some("5") => config.translate.package_url = value.into(),
                 _ if version == Some("5") && key.starts_with("paste_rule.") => {
                     let name = process_name(&key["paste_rule.".len()..])?;
                     if config.paste_rules.insert(name, PasteKey::parse(value)?).is_some() {
@@ -596,6 +677,7 @@ impl Config {
         ]) {
             return Err("搜索框、截图、录屏、快速剪辑与键盘面板热键必须两两不同。".into());
         }
+        config.translate.validate()?;
         Ok(config)
     }
 
@@ -683,6 +765,19 @@ impl Config {
         for (key, binding) in &self.bindings {
             text.push_str(&format!("bind.{key}={}\n", binding.serialize()));
         }
+        if self.translate != TranslateConfig::default() {
+            text.push_str(&format!("translate_mode={}\n", self.translate.mode.name()));
+            for (key, value) in [
+                ("translate_base_url", &self.translate.base_url),
+                ("translate_api_key", &self.translate.api_key),
+                ("translate_model", &self.translate.model),
+                ("translate_package_url", &self.translate.package_url),
+            ] {
+                if !value.is_empty() {
+                    text.push_str(&format!("{key}={value}\n"));
+                }
+            }
+        }
         for (key, label) in &self.labels {
             text.push_str(&format!("label.{key}={label}\n"));
         }
@@ -729,6 +824,45 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_defaults_and_persists_optional_settings() {
+        let default = Config::parse("version=5\n").unwrap();
+        assert_eq!(default.translate.mode, TranslateMode::OnlineFree);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("KeyMint/config.ini");
+        let mut config = default;
+        config.translate = TranslateConfig {
+            mode: TranslateMode::OnlineCustom,
+            base_url: "https://api.example.com/v1".into(),
+            api_key: "example==".into(),
+            model: "test-model".into(),
+            package_url: "https://downloads.example.com/en-zh.zip?build=1".into(),
+        };
+        config.save_to(&path).unwrap();
+        let loaded = Config::load_from(dir.path()).unwrap();
+        assert!(loaded.translate == config.translate);
+        config.translate.mode = TranslateMode::OfflineLocal;
+        config.save_to(&path).unwrap();
+        assert_eq!(Config::load_from(dir.path()).unwrap().translate.mode, TranslateMode::OfflineLocal);
+    }
+
+    #[test]
+    fn translation_rejects_incomplete_duplicate_and_unsafe_settings() {
+        for value in [
+            "translate_mode=auto\n",
+            "translate_mode=online_custom\ntranslate_model=model\n",
+            "translate_base_url=http://example.com/v1\n",
+            "translate_base_url=https://user:pass@example.com/v1\n",
+            "translate_base_url=https://example.com/v1?key=secret\n",
+            "translate_api_key=two words\n",
+            "translate_package_url=http://localhost/pkg.zip\n",
+            "translate_mode=offline_local\ntranslate_mode=online_free\n",
+        ] {
+            assert!(Config::parse(&format!("version=5\n{value}")).is_err(), "{value}");
+        }
+        assert!(Config::parse("version=5\ntranslate_mode=online_custom\ntranslate_base_url=http://127.0.0.1:1234/v1\ntranslate_model=m\n").is_ok());
+    }
     #[test]
     fn paste_rules_allow_explicit_override_and_normalize_names() {
         let mut config = Config::default();
