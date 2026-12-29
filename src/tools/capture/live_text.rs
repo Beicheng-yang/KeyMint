@@ -22,53 +22,6 @@ const HIGHLIGHT_COLOR: [u8; 3] = [255, 160, 56]; // BGRA 顺序：浅蓝划词�
 #[cfg(windows)]
 const HIGHLIGHT_ALPHA: u32 = 96; // ~38%
 
-#[cfg(windows)]
-#[path = "translation_view.rs"]
-mod translation_view;
-#[cfg(windows)]
-use translation_view::View;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DisplayLayer {
-    Original,
-    Translation,
-    Bilingual,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct TranslationJob {
-    pub session: u64,
-    pub revision: u64,
-    pub request: u64,
-}
-
-impl TranslationJob {
-    pub(super) fn matches(self, active: Option<Self>, session: u64, revision: u64) -> bool {
-        active == Some(self) && self.session == session && self.revision == revision
-    }
-}
-
-struct TranslationText {
-    source: Vec<String>,
-    translated: Vec<String>,
-}
-
-impl TranslationText {
-    fn new(source: Vec<String>, translated: Vec<String>) -> Option<Self> {
-        (!source.is_empty() && source.len() == translated.len()).then_some(Self { source, translated })
-    }
-
-    fn full(&self, layer: DisplayLayer) -> String {
-        match layer {
-            DisplayLayer::Original => self.source.join("\n"),
-            DisplayLayer::Translation => self.translated.join("\n"),
-            DisplayLayer::Bilingual => self.source.iter().zip(&self.translated)
-                .map(|(source, translated)| format!("{source}\n{translated}"))
-                .collect::<Vec<_>>().join("\n\n"),
-        }
-    }
-}
-
 /// 识字态状态机。
 pub(super) enum LiveTextState {
     /// 普通截图态。
@@ -210,12 +163,8 @@ struct YEntry {
     line_idx: usize,
 }
 
-/// 原地识字会话数据（包含几何缓存、划词状态、阶段 3 展示层扩展口）。
+/// 原地识字会话数据（包含几何缓存、划词状态）。
 pub(super) struct LiveTextSession {
-    #[allow(dead_code)]
-    pub session_id: u64,
-    #[allow(dead_code)]
-    pub revision: u64,
     /// 创建该会话时的选区（覆盖层坐标）。
     pub selection: Area,
     /// 原始识别全文。
@@ -224,13 +173,8 @@ pub(super) struct LiveTextSession {
     pub lines: Vec<LiveLine>,
     /// 行框几何是否降级（true 时 lines 为空，仅支持复制全文或打开编辑窗）。
     pub geometry_degraded: bool,
-    /// 供「编辑全文」复用的选区 PNG，避免 UI 线程重复编码。
+    /// 供「编辑全文」「翻译」复用的选区 PNG，避免 UI 线程重复编码。
     pub png: Vec<u8>,
-    pub display_layer: DisplayLayer,
-    pub show_translation: bool,
-    translation: Option<TranslationText>,
-    #[cfg(windows)]
-    view: Option<View>,
     /// 当前划词选区。
     pub selection_range: Option<TextSelection>,
     /// 是否正在拖拽划词。
@@ -247,15 +191,11 @@ pub(super) struct LiveTextSession {
 impl LiveTextSession {
     /// 构建纯逻辑会话（供跨平台单元测试与 Windows 包装调用）。
     fn build_core(
-        session_id: u64,
-        revision: u64,
         selection: Area,
         output: OcrOutput,
         png: Vec<u8>,
         mut measure: impl FnMut(&str, Area) -> Vec<f32>,
     ) -> (
-        u64,
-        u64,
         Area,
         String,
         Vec<LiveLine>,
@@ -301,8 +241,6 @@ impl LiveTextSession {
         };
         let (y_index, max_bottom) = build_y_index(&ordered);
         (
-            session_id,
-            revision,
             selection,
             full_text,
             ordered,
@@ -315,41 +253,23 @@ impl LiveTextSession {
 
     #[cfg(windows)]
     pub(super) unsafe fn new(
-        session_id: u64,
-        revision: u64,
         selection: Area,
         output: OcrOutput,
         png: Vec<u8>,
         original: &Surface,
         measure_dc: HDC,
     ) -> Result<Self> {
-        let (
-            session_id,
-            revision,
-            selection,
-            full_text,
-            lines,
-            geometry_degraded,
-            png,
-            y_index,
-            max_bottom,
-        ) = Self::build_core(session_id, revision, selection, output, png, |text, _rect| {
-            measure_norm_x(measure_dc, text)
-        });
+        let (selection, full_text, lines, geometry_degraded, png, y_index, max_bottom) =
+            Self::build_core(selection, output, png, |text, _rect| {
+                measure_norm_x(measure_dc, text)
+            });
         let base = compose_static_base(original, selection, &lines)?;
         Ok(Self {
-            session_id,
-            revision,
             selection,
             full_text,
             lines,
             geometry_degraded,
             png,
-            display_layer: DisplayLayer::Original,
-            show_translation: false,
-            translation: None,
-            #[cfg(windows)]
-            view: None,
             selection_range: None,
             dragging: false,
             painted_bounds: None,
@@ -367,81 +287,13 @@ impl LiveTextSession {
         self.full_text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect()
     }
 
-    #[cfg(windows)]
-    pub(super) fn has_translation(&self) -> bool {
-        self.translation.is_some()
-    }
-
-    #[cfg(windows)]
-    pub(super) unsafe fn install_translation(
-        &mut self, source: Vec<String>, translated: Vec<String>, monitor: Area, scale: f64,
-    ) -> Result<()> {
-        let text = TranslationText::new(source, translated).ok_or("译文行数与原文不一致。")?;
-        let view = View::build(self, &text, DisplayLayer::Translation, monitor, scale)?;
-        self.translation = Some(text);
-        self.set_view(DisplayLayer::Translation, Some(view));
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    pub(super) unsafe fn switch_layer(&mut self, layer: DisplayLayer, monitor: Area, scale: f64) -> Result<()> {
-        let Some(text) = &self.translation else { return Ok(()); };
-        if self.display_layer == layer {
-            return Ok(());
-        }
-        let view = if layer == DisplayLayer::Original { None }
-            else { Some(View::build(self, text, layer, monitor, scale)?) };
-        self.set_view(layer, view);
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn set_view(&mut self, layer: DisplayLayer, view: Option<View>) {
-        self.reset_for_layer(layer);
-        self.view = view;
-    }
-
-    #[cfg(windows)]
-    pub(super) fn card_area(&self) -> Option<Area> {
-        self.view.as_ref().and_then(|view| view.is_card().then_some(view.area))
-    }
-
-    #[cfg(windows)]
-    pub(super) unsafe fn scroll_card(&mut self, steps: i32) -> Result<bool> {
-        self.clear_selection();
-        if let Some(view) = &mut self.view {
-            return view.scroll(steps);
-        }
-        Ok(false)
-    }
-
     pub(super) fn display_lines(&self) -> &[LiveLine] {
-        #[cfg(windows)]
-        if let Some(view) = &self.view {
-            return &view.lines;
-        }
         &self.lines
-    }
-
-    pub(super) fn layer_text(&self) -> String {
-        match (self.display_layer, &self.translation) {
-            (DisplayLayer::Original, _) | (_, None) => self.full_text.clone(),
-            (layer, Some(text)) => text.full(layer),
-        }
-    }
-
-    pub(super) fn reset_for_layer(&mut self, layer: DisplayLayer) {
-        self.clear_selection();
-        self.display_layer = layer;
-        self.show_translation = true;
     }
 
     /// 通过 y 区间索引快速命中文字行（严格检查扩充后的高亮框）。
     pub(super) fn hit_line(&self, p: (i32, i32)) -> Option<usize> {
         let (index, bottoms) = (&self.y_index, &self.max_bottom);
-        #[cfg(windows)]
-        let (index, bottoms) = self.view.as_ref()
-            .map_or((index, bottoms), |view| (&view.y_index, &view.max_bottom));
         let lines = self.display_lines();
         let hi = index.partition_point(|e| e.top <= p.1);
         for i in (0..hi).rev() {
@@ -532,7 +384,7 @@ impl LiveTextSession {
         if let Some(selected) = self.selected_text().filter(|s| !s.is_empty()) {
             ("已复制选中文字", selected)
         } else {
-            ("已复制全文", self.layer_text())
+            ("已复制全文", self.full_text.clone())
         }
     }
 
@@ -560,9 +412,6 @@ impl LiveTextSession {
     #[cfg(windows)]
     pub(super) unsafe fn paint_into(&self, frame: &Surface, clip: Area) {
         self.blit_layer(frame, clip, self.selection, &self.base);
-        if let Some(view) = &self.view {
-            self.blit_layer(frame, clip, view.area, &view.surface);
-        }
         let rects = self.highlight_rects();
         if rects.is_empty() {
             return;
@@ -1079,25 +928,6 @@ fn blend_rect_bgra(pixels: &mut [u8], stride_px: i32, area: Area, bgr: [u8; 3], 
 mod tests {
     use super::*;
 
-    #[test]
-    fn translation_job_rejects_old_revisions_sessions_retries_and_closed_capture() {
-        let job = TranslationJob { session: 5, revision: 3, request: 2 };
-        assert!(job.matches(Some(job), 5, 3));
-        assert!(!job.matches(Some(job), 5, 4));
-        assert!(!job.matches(Some(job), 6, 3));
-        assert!(!job.matches(Some(TranslationJob { request: 3, ..job }), 5, 3));
-        assert!(!job.matches(None, 5, 3));
-    }
-
-    #[test]
-    fn translation_text_preserves_pair_order_for_each_view() {
-        let text = TranslationText::new(vec!["first".into(), "second".into()], vec!["甲".into(), "乙".into()]).unwrap();
-        assert_eq!(text.full(DisplayLayer::Original), "first\nsecond");
-        assert_eq!(text.full(DisplayLayer::Translation), "甲\n乙");
-        assert_eq!(text.full(DisplayLayer::Bilingual), "first\n甲\n\nsecond\n乙");
-        assert!(TranslationText::new(vec!["first".into()], vec![]).is_none());
-    }
-
     fn line(left: u32, top: u32, right: u32, bottom: u32, text: &str) -> OcrLine {
         OcrLine {
             quad: [
@@ -1306,23 +1136,16 @@ mod tests {
             ],
             geometry_degraded: false,
         };
-        let (_, _, _, _, lines, degraded, _, y_index, max_bottom) =
-            LiveTextSession::build_core(1, 2, sel, output, Vec::new(), |t, _| estimate_norm_x(t));
+        let (_, _, lines, degraded, _, y_index, max_bottom) =
+            LiveTextSession::build_core(sel, output, Vec::new(), |t, _| estimate_norm_x(t));
         assert!(!degraded);
         assert_eq!(lines.len(), 2);
         let mut session = LiveTextSession {
-            session_id: 1,
-            revision: 2,
             selection: sel,
             full_text: "A\nB".into(),
             lines,
             geometry_degraded: false,
             png: Vec::new(),
-            display_layer: DisplayLayer::Original,
-            show_translation: false,
-            translation: None,
-            #[cfg(windows)]
-            view: None,
             selection_range: None,
             dragging: false,
             painted_bounds: None,
@@ -1335,28 +1158,22 @@ mod tests {
         // 间隙吸附到最近行（line 0 visual bottom=52，line 1 visual top=68，中点为 60）。
         assert_eq!(session.nearest_caret((40, 58)).unwrap().line, 0);
         assert_eq!(session.nearest_caret((40, 62)).unwrap().line, 1);
-        session.translation = TranslationText::new(vec!["A".into(), "B".into()], vec!["甲".into(), "乙".into()]);
         session.selection_range = Some(TextSelection {
             anchor: TextPos { line: 0, char_idx: 0 },
             focus: TextPos { line: 0, char_idx: 1 },
         });
         assert_eq!(session.selected_text().as_deref(), Some("A"));
-        session.reset_for_layer(DisplayLayer::Translation);
-        assert!(session.show_translation);
+        assert!(session.damage_for_current().is_some());
+        assert!(session.clear_selection().is_some());
         assert!(session.selected_text().is_none());
-        assert_eq!(session.layer_text(), "甲\n乙");
-        session.reset_for_layer(DisplayLayer::Bilingual);
-        assert_eq!(session.layer_text(), "A\n甲\n\nB\n乙");
-        session.reset_for_layer(DisplayLayer::Original);
-        assert_eq!(session.layer_text(), "A\nB");
 
         let degraded_out = OcrOutput {
             full_text: "仅全文".into(),
             lines: Vec::new(),
             geometry_degraded: true,
         };
-        let (_, _, _, full_text, lines, degraded, _, _, _) =
-            LiveTextSession::build_core(1, 3, sel, degraded_out, Vec::new(), |t, _| {
+        let (_, full_text, lines, degraded, _, _, _) =
+            LiveTextSession::build_core(sel, degraded_out, Vec::new(), |t, _| {
                 estimate_norm_x(t)
             });
         assert!(degraded);

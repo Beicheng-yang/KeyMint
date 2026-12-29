@@ -1,5 +1,5 @@
 #[cfg(windows)]
-use super::{live_text::DisplayLayer, overlay::*};
+use super::overlay::*;
 #[cfg(windows)]
 use super::*;
 #[cfg(windows)]
@@ -10,7 +10,7 @@ use mica::{inset, ACTIVE, EDGE, HOVER, SECONDARY};
 use std::f32::consts::FRAC_PI_2;
 
 #[cfg(all(test, not(windows)))]
-use crate::{capture_live_text::DisplayLayer, core::gfx::Area};
+use crate::core::gfx::Area;
 #[cfg(windows)]
 use marks::Tool as DrawTool;
 #[cfg(all(test, not(windows)))]
@@ -47,7 +47,6 @@ pub enum Button {
     Save,
     Ocr,
     Translate,
-    Layer(DisplayLayer),
     Pin,
     Scroll,
     Record,
@@ -97,14 +96,6 @@ const TOP: [Button; 16] = [
     Copy,
 ];
 const TOP_DIVIDERS: [usize; 3] = [7, 8, 13];
-const LIVE_TRANSLATION_SPECS: [(Button, i32); 6] = [
-    (CopyAll, 78),
-    (EditAll, 78),
-    (Layer(DisplayLayer::Translation), 54),
-    (Layer(DisplayLayer::Original), 54),
-    (Layer(DisplayLayer::Bilingual), 54),
-    (ExitLiveText, 78),
-];
 const LIVE_OCR_SPECS: [(Button, i32); 4] = [
     (CopyAll, 78),
     (EditAll, 78),
@@ -116,25 +107,16 @@ fn px(n: i32, scale: f64) -> i32 {
     (f64::from(n) * scale).round() as i32
 }
 
-fn live_specs(show_translation: bool) -> &'static [(Button, i32)] {
-    if show_translation {
-        &LIVE_TRANSLATION_SPECS
-    } else {
-        &LIVE_OCR_SPECS
-    }
-}
-
 fn build_live_row(
     monitor: Area,
     anchor: Area,
     scale: f64,
-    show_translation: bool,
 ) -> (Area, Vec<(Button, Area)>, Vec<Area>) {
     let pad = px(4, scale);
     let h_btn = px(32, scale);
     let h = h_btn + 2 * pad;
     let selection_gap = px(12, scale);
-    let specs = live_specs(show_translation);
+    let specs = &LIVE_OCR_SPECS;
     let div_indices = [2, specs.len() - 1];
     let raw_w = specs.iter().map(|&(_, w)| px(w, scale)).sum::<i32>() + 6 * pad;
     let x = (anchor.x + (anchor.w - raw_w) / 2)
@@ -243,10 +225,7 @@ struct Layout {
 #[cfg(windows)]
 impl Overlay {
     fn live_toolbar(&self, a: Area) -> Layout {
-        let session = self.live_text.session().unwrap();
-        let a = session.card_area().unwrap_or(a);
-        let (row, items, dividers) =
-            build_live_row(self.monitor, a, self.scale, session.show_translation);
+        let (row, items, dividers) = build_live_row(self.monitor, a, self.scale);
         Layout {
             rows: vec![row],
             items,
@@ -369,7 +348,6 @@ impl Overlay {
                 MosaicMode(brush) => self.mosaic_brush == brush,
                 Color(c) => c == self.color,
                 Pick => self.picking,
-                Layer(layer) => self.live_text.session().is_some_and(|session| session.display_layer == layer),
                 _ => false,
             };
             let hover = r.contains(self.pointer);
@@ -410,11 +388,6 @@ impl Overlay {
                 h,
             };
             match b {
-                Layer(layer) => label(dc, r, match layer {
-                    DisplayLayer::Translation => "译文",
-                    DisplayLayer::Original => "原文",
-                    DisplayLayer::Bilingual => "双语",
-                }, INK),
                 CopyAll => label(dc, r, "复制全文", TEAL),
                 EditAll => label(dc, r, "编辑全文", INK),
                 ExitLiveText => label(dc, r, "退出识字", INK),
@@ -515,7 +488,7 @@ fn hint(b: Button, mode: Mode) -> Option<&'static str> {
         Close => "退出截图 (Esc)",
         Copy if mode == Mode::Ocr => "复制 (Ctrl+C)",
         Copy => "复制 (Ctrl+C / Enter)",
-        CopyAll => "复制当前视图全文 (Ctrl+C)",
+        CopyAll => "复制全部识别文字 (Ctrl+C)",
         EditAll => "打开非模态编辑窗口",
         ExitLiveText => "返回普通选区 (Esc)",
         Choose => "调色板",
@@ -823,21 +796,19 @@ mod tests {
     fn live_toolbar_geometry_matches_button_widths_and_dividers() {
         let monitor = Area { x: 0, y: 0, w: 1920, h: 1080 };
         let sel = Area { x: 500, y: 300, w: 500, h: 250 };
-        for show_translation in [false, true] {
-            for scale in [1.0, 1.5] {
-                let (row, items, dividers) = build_live_row(monitor, sel, scale, show_translation);
-                let pad = px(4, scale);
-                assert_eq!(items.len(), live_specs(show_translation).len());
-                assert_eq!(dividers.len(), 2);
-                let last = items.last().unwrap().1;
-                assert_eq!(last.x + last.w + pad, row.x + row.w);
-                assert_eq!(items[0].1.x, row.x + pad);
-                for pair in items.windows(2) {
-                    assert!(pair[0].1.x + pair[0].1.w <= pair[1].1.x);
-                }
-                for d in &dividers {
-                    assert!(d.x > row.x && d.x + d.w < row.x + row.w);
-                }
+        for scale in [1.0, 1.5] {
+            let (row, items, dividers) = build_live_row(monitor, sel, scale);
+            let pad = px(4, scale);
+            assert_eq!(items.len(), LIVE_OCR_SPECS.len());
+            assert_eq!(dividers.len(), 2);
+            let last = items.last().unwrap().1;
+            assert_eq!(last.x + last.w + pad, row.x + row.w);
+            assert_eq!(items[0].1.x, row.x + pad);
+            for pair in items.windows(2) {
+                assert!(pair[0].1.x + pair[0].1.w <= pair[1].1.x);
+            }
+            for d in &dividers {
+                assert!(d.x > row.x && d.x + d.w < row.x + row.w);
             }
         }
     }

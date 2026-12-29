@@ -8,7 +8,7 @@ pub(super) fn extract_copy_text(full: &[u16], start: usize, end: usize) -> Vec<u
 }
 
 #[derive(Default)]
-pub(super) enum CopyState<R> {
+pub(crate) enum CopyState<R> {
     #[default]
     Idle,
     Writing(R),
@@ -16,25 +16,25 @@ pub(super) enum CopyState<R> {
 }
 
 impl<R> CopyState<R> {
-    pub(super) fn writing(&self) -> Option<&R> {
+    pub(crate) fn writing(&self) -> Option<&R> {
         match self {
             Self::Writing(receipt) => Some(receipt),
             _ => None,
         }
     }
 
-    pub(super) fn feedback(&self) -> Option<Instant> {
+    pub(crate) fn feedback(&self) -> Option<Instant> {
         match self {
             Self::Feedback(at) => Some(*at),
             _ => None,
         }
     }
 
-    pub(super) fn complete(&mut self, now: Instant) {
+    pub(crate) fn complete(&mut self, now: Instant) {
         *self = Self::Feedback(now);
     }
 
-    pub(super) fn expire(&mut self, now: Instant) -> bool {
+    pub(crate) fn expire(&mut self, now: Instant) -> bool {
         if self
             .feedback()
             .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(1500))

@@ -15,6 +15,7 @@ use crate::{
         ocr,
         quick_clip,
         record::{self, RecordPhase},
+        translate,
     },
 };
 use std::{
@@ -128,8 +129,8 @@ impl Resident {
 
     fn can_elevate(&self) -> bool {
         !self.busy && !self.recorder.is_active() && self.pending_paste.is_none()
-            && !ocr::busy() && !ocr::editing() && self.hotkey.recording.is_null()
-            && !unsafe { history::busy() }
+            && !ocr::busy() && !ocr::editing() && !unsafe { translate::busy() }
+            && self.hotkey.recording.is_null() && !unsafe { history::busy() }
     }
 
     pub(crate) fn elevation_pending(&self) -> bool {
@@ -232,8 +233,8 @@ impl Resident {
                 }
                 Err(TryRecvError::Disconnected) => "管理员交接准备线程已停止。".into(),
                 Ok(result) => match result.and_then(|_| {
-                    if ocr::editing() || ocr::busy() {
-                        return Err("识字操作正在进行，管理员交接已取消。".into());
+                    if ocr::editing() || ocr::busy() || translate::busy() {
+                        return Err("识字或翻译操作正在进行，管理员交接已取消。".into());
                     }
                     self.config.save()?;
                     self.hotkey.unregister(hwnd);
@@ -248,8 +249,8 @@ impl Resident {
                 },
             },
             Elevation::WaitingForAck(pipe, deadline) => {
-                let result = if ocr::editing() || ocr::busy() {
-                    Err("识字操作正在进行，管理员交接已取消。".into())
+                let result = if ocr::editing() || ocr::busy() || translate::busy() {
+                    Err("识字或翻译操作正在进行，管理员交接已取消。".into())
                 } else {
                     pipe.poll_ack(deadline)
                 };
@@ -262,6 +263,7 @@ impl Resident {
                         Ok(()) => {
                             KillTimer(hwnd, ADMIN_TIMER);
                             ocr::close_all();
+                            translate::close_all();
                             PostQuitMessage(0);
                             return;
                         }
@@ -1089,6 +1091,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             KillTimer(hwnd, AWAKE_TIMER);
             pin::close_all();
             ocr::close_all();
+            translate::close_all();
             quick_clip::ui::close();
             (*ptr).hotkey.unregister(hwnd);
             Shell_NotifyIconW(NIM_DELETE, &icon(hwnd, &(*ptr).awake));
@@ -1332,6 +1335,9 @@ unsafe fn resident_impl(arrival: Option<handoff::Arrival>, normal_autostart: boo
                     continue;
                 }
                 if ocr::handle_dialog_message(&msg) {
+                    continue;
+                }
+                if translate::handle_message(&msg) {
                     continue;
                 }
                 if quick_clip::ui::handle_message(&msg) {

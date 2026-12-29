@@ -338,7 +338,7 @@ fn free_with_provider(
         .collect()
 }
 
-pub(super) fn free(lines: &[String], cancel: &Cancel) -> Result<Vec<String>> {
+pub(super) fn free(lines: &[String], cancel: &Cancel) -> Result<(Vec<String>, FreeProvider)> {
     let client = Client::open_with_timeouts(3000, 3000, 4000, 6000)?;
     translate_free_with(lines, cancel, &FreeProvider::ORDER, |provider, lines, cancel| {
         free_with_provider(&client, provider, lines, cancel)

@@ -14,9 +14,12 @@ use std::{
     process::{Command, Stdio},
     sync::{mpsc, Mutex},
 };
-mod copy_selection;
+#[cfg(windows)]
+pub(crate) mod copy_selection;
 pub(crate) mod output;
-mod preview;
+#[cfg(windows)]
+pub(crate) mod preview;
+#[cfg(windows)]
 mod result_window;
 use crate::ocr_prepare::{retry, MODELS};
 use output::{parse_process_output, recognize_strips, ImageArea, OcrError, OcrOutput, PADDING};
@@ -298,6 +301,9 @@ fn recognize_file(
         area,
     )
 }
+
+pub(crate) type OcrReply = std::result::Result<OcrOutput, OcrError>;
+pub(crate) type PendingOcr = (u64, u64, Vec<u8>, OcrReply);
 
 type Reply = Result<String>;
 

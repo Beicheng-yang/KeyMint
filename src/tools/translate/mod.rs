@@ -13,10 +13,30 @@ mod helper;
 mod http;
 mod package;
 mod protocol;
+pub(crate) mod window;
 #[cfg(windows)]
 pub(crate) use package::{download, import, remove, status};
+#[cfg(windows)]
+pub(crate) use window::{busy, close_all, handle_message, open_image, open_pending_ocr, open_text};
 
 type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Output {
+    pub lines: Vec<String>,
+    pub engine: String,
+}
+
+pub(crate) fn engine_label(mode: TranslateMode, provider: Option<FreeProvider>) -> String {
+    match mode {
+        TranslateMode::OnlineFree => match provider {
+            Some(provider) => format!("在线 · {}", provider.name()),
+            None => "在线 · 免配翻译".into(),
+        },
+        TranslateMode::OnlineCustom => "在线 · 自定义 API".into(),
+        TranslateMode::OfflineLocal => "离线英翻中".into(),
+    }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Cancel(Arc<AtomicBool>);
@@ -53,7 +73,7 @@ pub(crate) fn lines(
     config: &TranslateConfig,
     lines: &[String],
     cancel: &Cancel,
-) -> Result<Vec<String>> {
+) -> Result<Output> {
     cancel.check()?;
     if lines.is_empty() {
         return Err("未识别到可翻译的文字。".into());
@@ -63,9 +83,27 @@ pub(crate) fn lines(
     }
     route(
         config.mode,
-        || http::free(lines, cancel),
-        || http::custom(config, lines, cancel),
-        || helper::translate(lines, cancel),
+        || {
+            let (translated, provider) = http::free(lines, cancel)?;
+            Ok(Output {
+                lines: translated,
+                engine: engine_label(config.mode, Some(provider)),
+            })
+        },
+        || {
+            let translated = http::custom(config, lines, cancel)?;
+            Ok(Output {
+                lines: translated,
+                engine: engine_label(config.mode, None),
+            })
+        },
+        || {
+            let translated = helper::translate(lines, cancel)?;
+            Ok(Output {
+                lines: translated,
+                engine: engine_label(config.mode, None),
+            })
+        },
     )
 }
 
@@ -90,7 +128,7 @@ pub(super) fn format_network_error(step: &str, code: Option<i32>, detail: &str) 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FreeProvider {
+pub(crate) enum FreeProvider {
     Volcengine,
     MyMemory,
     Google,
@@ -127,12 +165,12 @@ pub(super) fn translate_free_with(
     cancel: &Cancel,
     providers: &[FreeProvider],
     mut call: impl FnMut(FreeProvider, &[String], &Cancel) -> Result<Vec<String>>,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, FreeProvider)> {
     let mut failures = Vec::new();
     for &provider in providers {
         cancel.check()?;
         match call(provider, lines, cancel) {
-            Ok(translated) => return Ok(translated),
+            Ok(translated) => return Ok((translated, provider)),
             Err(err) => {
                 cancel.check()?;
                 failures.push((provider.name().to_owned(), err));
@@ -188,7 +226,7 @@ mod tests {
         );
         let input = vec!["Hello".into()];
         let mut seen = Vec::new();
-        let translated =
+        let (translated, provider) =
             translate_free_with(&input, &Cancel::default(), &FreeProvider::ORDER, |p, _, _| {
                 seen.push(p);
                 if p == FreeProvider::MyMemory {
@@ -199,6 +237,20 @@ mod tests {
             })
             .unwrap();
         assert_eq!(translated, ["你好"]);
+        assert_eq!(provider, FreeProvider::MyMemory);
+        assert_eq!(
+            engine_label(TranslateMode::OnlineFree, Some(provider)),
+            "在线 · MyMemory"
+        );
+        assert_eq!(
+            engine_label(TranslateMode::OnlineFree, Some(FreeProvider::Volcengine)),
+            "在线 · 火山翻译"
+        );
+        assert_eq!(
+            engine_label(TranslateMode::OnlineCustom, None),
+            "在线 · 自定义 API"
+        );
+        assert_eq!(engine_label(TranslateMode::OfflineLocal, None), "离线英翻中");
         assert_eq!(seen, [FreeProvider::Volcengine, FreeProvider::MyMemory]);
 
         let cancel = Cancel::default();
