@@ -308,7 +308,7 @@ mod tests {
         let result = check_protected(&target)
             .and_then(|()| super::super::recognize(&target, image, false));
         active.remove(&target, OcrDirectory::Cache, elevated).unwrap();
-        assert_eq!(result.unwrap(), "");
+        assert_eq!(result.unwrap().full_text, "");
         assert!(!target.exists());
     }
 

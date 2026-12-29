@@ -15,9 +15,11 @@ use std::{
     sync::{mpsc, Mutex},
 };
 mod copy_selection;
+pub(crate) mod output;
 mod preview;
 mod result_window;
 use crate::ocr_prepare::{retry, MODELS};
+use output::{parse_process_output, recognize_strips, ImageArea, OcrError, OcrOutput, PADDING};
 
 static ENGINE: Mutex<bool> = Mutex::new(false);
 pub(crate) fn busy() -> bool {
@@ -36,15 +38,24 @@ pub(crate) unsafe fn close_all() {
     result_window::close_all();
 }
 
-struct EngineUse;
+pub(crate) struct EngineUse(());
 impl EngineUse {
-    fn begin() -> Result<Self> {
+    pub(crate) fn begin() -> Result<Self> {
         let mut engine = ENGINE.lock().map_err(|_| "无法访问识字组件。")?;
         if *engine {
             return Err("识字正在运行，请稍后重试。".into());
         }
         *engine = true;
-        Ok(Self)
+        Ok(Self(()))
+    }
+
+    /// 在工作线程执行识字。长图使用截图工具生成的非交错 RGB PNG。
+    pub(crate) fn recognize(
+        &mut self,
+        png: Vec<u8>,
+        long: bool,
+    ) -> std::result::Result<OcrOutput, OcrError> {
+        recognize_image(png, long).map_err(OcrError::Engine)?.require_text()
     }
 }
 impl Drop for EngineUse {
@@ -175,7 +186,7 @@ impl Drop for CaptureWorkspace {
     }
 }
 
-fn recognize(engine: &Path, image: Vec<u8>, long: bool) -> Result<String> {
+fn recognize(engine: &Path, image: Vec<u8>, long: bool) -> Result<OcrOutput> {
     let elevated = unsafe { crate::app::security::elevated()? };
     if elevated && !cfg!(feature = "bundled-ocr") {
         return Err("管理员模式仅支持内置 OCR 组件。".into());
@@ -213,44 +224,60 @@ fn recognize(engine: &Path, image: Vec<u8>, long: bool) -> Result<String> {
     }
     let executable = engine.join("RapidOcrOnnx.exe");
     if long {
-        recognize_strips(&executable, work_dir, &image)
+        recognize_strips(&image, &work_dir.join("capture.png"), |area| {
+            recognize_file(&executable, work_dir, area, elevated)
+        })
     } else {
+        let mut decoder = png::Decoder::new(image.as_slice());
+        let info = decoder.read_header_info().map_err(|e| e.to_string())?;
+        let area = ImageArea {
+            width: info.width,
+            height: info.height,
+            top: 0,
+        };
         fs::write(work_dir.join("capture.png"), image).map_err(|e| e.to_string())?;
-        recognize_file(&executable, work_dir)
+        recognize_file(&executable, work_dir, area, elevated)
     }
 }
 
-fn recognize_file(executable: &Path, work_dir: &Path) -> Result<String> {
+fn recognize_file(
+    executable: &Path,
+    work_dir: &Path,
+    area: ImageArea,
+    elevated: bool,
+) -> Result<OcrOutput> {
+    let padding = PADDING.to_string();
     let args = [
-            "--models",
-            ".",
-            "--det",
-            MODELS[0],
-            "--rec",
-            MODELS[1],
-            "--cls",
-            MODELS[2],
-            "--keys",
-            MODELS[3],
-            "--image",
-            "./capture.png",
-            "--numThread",
-            "2",
-            "--doAngle",
-            "0",
-            "--maxSideLen",
-            "1280",
-            "--GPU",
-            "-1",
+        "--models",
+        ".",
+        "--det",
+        MODELS[0],
+        "--rec",
+        MODELS[1],
+        "--cls",
+        MODELS[2],
+        "--keys",
+        MODELS[3],
+        "--image",
+        "./capture.png",
+        "--numThread",
+        "2",
+        "--doAngle",
+        "0",
+        "--padding",
+        &padding,
+        "--maxSideLen",
+        "1280",
+        "--GPU",
+        "-1",
     ];
     #[cfg(feature = "bundled-ocr")]
-    if unsafe { crate::app::security::elevated()? } {
+    if elevated {
         let (exit, log) = restricted::run(executable, work_dir, &args)?;
-        if exit != 0 {
-            return Err(format!("识字引擎退出（{exit}）。{}", String::from_utf8_lossy(&log).trim()));
-        }
-        return recognized_text(&log);
+        return parse_process_output((exit != 0).then_some((&exit, &[])), &log, area);
     }
+    #[cfg(not(feature = "bundled-ocr"))]
+    let _ = elevated;
     let mut command = Command::new(executable);
     command.current_dir(work_dir)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -265,89 +292,17 @@ fn recognize_file(executable: &Path, work_dir: &Path) -> Result<String> {
     let output = child
         .wait_with_output()
         .map_err(|e| path_error("无法读取识字引擎输出", executable, e))?;
-    if !output.status.success() {
-        return Err(format!(
-            "识字引擎退出（{}）。{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    recognized_text(&output.stdout)
-}
-
-fn recognized_text(output: &[u8]) -> Result<String> {
-    let log = String::from_utf8_lossy(output);
-    let text = log
-        .rsplit_once("FullDetectTime(")
-        .and_then(|(_, tail)| tail.split_once('\n'))
-        .map(|(_, text)| text.trim().to_owned())
-        .ok_or("识字引擎未返回结果。")?;
-    Ok(text)
-}
-
-fn recognize_strips(executable: &Path, work_dir: &Path, image: &[u8]) -> Result<String> {
-    const HEIGHT: usize = 1280;
-    const OVERLAP: usize = 80;
-    let mut reader = png::Decoder::new(image)
-        .read_info()
-        .map_err(|e| e.to_string())?;
-    let info = reader.info();
-    let (width, height) = (info.width, info.height as usize);
-    let stride = width as usize * 3;
-    let path = work_dir.join("capture.png");
-    if height <= HEIGHT {
-        fs::write(path, image).map_err(|e| e.to_string())?;
-        return recognize_file(executable, work_dir);
-    }
-    // 引擎会缩小长边，按行解码分段可保留长图中的文字像素。
-    let mut pixels = Vec::with_capacity(stride * HEIGHT);
-    let mut lines: Vec<String> = Vec::new();
-    let mut y = 0;
-    while y < height {
-        while y < height && pixels.len() < stride * HEIGHT {
-            let row = reader
-                .next_row()
-                .map_err(|e| e.to_string())?
-                .ok_or("长截图行数据不完整。")?;
-            pixels.extend_from_slice(row.data());
-            y += 1;
-        }
-        let file = fs::File::create(&path).map_err(|e| e.to_string())?;
-        let mut encoder = png::Encoder::new(
-            std::io::BufWriter::new(file),
-            width,
-            (pixels.len() / stride) as u32,
-        );
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-        writer
-            .write_image_data(&pixels)
-            .map_err(|e| e.to_string())?;
-        writer.finish().map_err(|e| e.to_string())?;
-        let text = recognize_file(executable, work_dir)?;
-        let next = text.lines().collect::<Vec<_>>();
-        let repeated = (1..=8.min(next.len()).min(lines.len()))
-            .rev()
-            .find(|&n| {
-                lines[lines.len() - n..]
-                    .iter()
-                    .map(|s| s.trim())
-                    .eq(next[..n].iter().map(|s| s.trim()))
-            })
-            .unwrap_or(0);
-        lines.extend(next[repeated..].iter().map(|line| (*line).to_owned()));
-        if y < height {
-            pixels.copy_within(stride * (HEIGHT - OVERLAP).., 0);
-            pixels.truncate(stride * OVERLAP);
-        }
-    }
-    Ok(lines.join("\n"))
+    parse_process_output(
+        (!output.status.success()).then_some((&output.status, &output.stderr)),
+        &output.stdout,
+        area,
+    )
 }
 
 type Reply = Result<String>;
+
 #[cfg(not(feature = "bundled-ocr"))]
-fn recognize_image(png: Vec<u8>, long: bool) -> Result<String> {
+fn recognize_image(png: Vec<u8>, long: bool) -> Result<OcrOutput> {
     let engine = sidecar_path()?;
     if !engine.join("RapidOcrOnnx.exe").is_file() {
         return Err("找不到 OCR 组件。请解压整个压缩包，并保留 EXE 旁的 ocr 文件夹。".into());
@@ -356,7 +311,7 @@ fn recognize_image(png: Vec<u8>, long: bool) -> Result<String> {
 }
 
 #[cfg(feature = "bundled-ocr")]
-fn recognize_image(png: Vec<u8>, long: bool) -> Result<String> {
+fn recognize_image(png: Vec<u8>, long: bool) -> Result<OcrOutput> {
     bundle::with_engine(|engine| recognize(engine, png, long))
 }
 
@@ -371,11 +326,15 @@ pub(crate) unsafe fn show_long(hwnd: HWND, png: Vec<u8>) -> Result<()> {
 
 unsafe fn show_image(hwnd: HWND, monitor: HMONITOR, png: Vec<u8>, long: bool) -> Result<()> {
     let preview = preview::Preview::from_png(&png)?;
-    let engine = EngineUse::begin()?;
+    let mut engine = EngineUse::begin()?;
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .spawn(move || {
-            let reply = recognize_image(png, long);
+            let reply = match engine.recognize(png, long) {
+                Ok(output) => Ok(output.full_text),
+                Err(OcrError::NoText) => Ok(String::new()),
+                Err(OcrError::Engine(error)) => Err(error),
+            };
             drop(engine);
             let _ = tx.send(reply);
         })

@@ -37,6 +37,9 @@ mod capture_shortcuts;
 #[cfg(all(test, not(windows)))]
 #[path = "tools/ocr/copy_selection.rs"]
 mod ocr_copy_selection;
+#[cfg(all(test, not(windows)))]
+#[path = "tools/ocr/output.rs"]
+mod ocr_output;
 #[cfg(windows)]
 mod tools;
 #[cfg(windows)]
