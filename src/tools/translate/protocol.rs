@@ -69,6 +69,45 @@ pub(super) fn parse_custom(bytes: &[u8], count: usize) -> Result<Vec<String>> {
     parse_batch(content.as_bytes(), count)
 }
 
+fn normalize_line(text: &str) -> Result<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return Err("免配在线服务返回了空译文或控制字符。".into());
+    }
+    Ok(text)
+}
+
+pub(super) fn parse_volcengine(bytes: &[u8]) -> Result<String> {
+    let payload: Value =
+        serde_json::from_slice(bytes).map_err(|_| "免配在线服务返回了无效 JSON。")?;
+    if let Some(code) = payload["base_resp"]["status_code"].as_i64() {
+        if code != 0 {
+            return Err("免配在线服务返回错误状态。".into());
+        }
+    }
+    let text = payload["translation"]
+        .as_str()
+        .ok_or("免配在线服务没有返回译文。")?;
+    normalize_line(text)
+}
+
+pub(super) fn parse_mymemory(bytes: &[u8]) -> Result<String> {
+    let payload: Value =
+        serde_json::from_slice(bytes).map_err(|_| "免配在线服务返回了无效 JSON。")?;
+    if let Some(status) = payload["responseStatus"].as_i64() {
+        if status != 200 {
+            return Err("免配在线服务返回错误状态。".into());
+        }
+    }
+    if payload["quotaFinished"].as_bool() == Some(true) {
+        return Err("免配在线服务今日额度已用完。".into());
+    }
+    let text = payload["responseData"]["translatedText"]
+        .as_str()
+        .ok_or("免配在线服务没有返回译文。")?;
+    normalize_line(text)
+}
+
 pub(super) fn parse_free(bytes: &[u8]) -> Result<String> {
     let payload: Value =
         serde_json::from_slice(bytes).map_err(|_| "免配在线服务返回了无效 JSON。")?;
@@ -77,17 +116,48 @@ pub(super) fn parse_free(bytes: &[u8]) -> Result<String> {
     for segment in segments {
         text.push_str(segment[0].as_str().ok_or("免配在线译文片段格式无效。")?);
     }
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() || text.chars().any(char::is_control) {
-        return Err("免配在线服务返回了空译文或控制字符。".into());
-    }
-    Ok(text)
+    normalize_line(&text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn volcengine_and_mymemory_parse_valid_lines_and_reject_errors() {
+        assert_eq!(
+            parse_volcengine(
+                br#"{"translation":"  \u4f60\u597d\n\u4e16\u754c  ","base_resp":{"status_code":0,"status_message":""}}"#
+            )
+            .unwrap(),
+            "你好 世界"
+        );
+        for invalid in [
+            r#"{"translation":"ok","base_resp":{"status_code":1}}"#,
+            r#"{"translation":"  ","base_resp":{"status_code":0}}"#,
+            r#"{"base_resp":{"status_code":0}}"#,
+            "<html>",
+        ] {
+            assert!(parse_volcengine(invalid.as_bytes()).is_err());
+        }
+
+        assert_eq!(
+            parse_mymemory(
+                br#"{"responseData":{"translatedText":"\u8bbe\u7f6e"},"quotaFinished":false,"responseStatus":200}"#
+            )
+            .unwrap(),
+            "设置"
+        );
+        for invalid in [
+            r#"{"responseData":{"translatedText":"ok"},"responseStatus":429}"#,
+            r#"{"responseData":{"translatedText":"ok"},"quotaFinished":true,"responseStatus":200}"#,
+            r#"{"responseData":{"translatedText":" "},"responseStatus":200}"#,
+            "not json",
+        ] {
+            assert!(parse_mymemory(invalid.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn free_joins_sentences_and_rejects_partial_responses() {

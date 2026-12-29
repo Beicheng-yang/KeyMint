@@ -1,7 +1,7 @@
 //! 使用 WinHTTP 的有界翻译请求和流式下载。
 //! 作者：yangyang
 
-use super::{protocol, Cancel, Result};
+use super::{format_network_error, protocol, translate_free_with, Cancel, FreeProvider, Result};
 use crate::core::{
     config::{translate_url, TranslateConfig},
     win::wide,
@@ -40,13 +40,7 @@ impl Drop for Handle {
 
 fn network_error(step: &str) -> String {
     let error = io::Error::last_os_error();
-    let hint = match error.raw_os_error() {
-        Some(12002) => "请求超时",
-        Some(12007 | 12029 | 12030 | 12031) => "服务无法连接，请检查网络或代理",
-        Some(12175) => "TLS 证书验证失败",
-        _ => "WinHTTP 请求失败",
-    };
-    format!("{step}失败：{hint}（{error}）")
+    format_network_error(step, error.raw_os_error(), &error.to_string())
 }
 
 fn check(ok: i32, step: &str) -> Result<()> {
@@ -59,22 +53,57 @@ fn check(ok: i32, step: &str) -> Result<()> {
 
 pub(super) struct Client(Handle);
 
-impl Client {
-    pub(super) fn open() -> Result<Self> {
-        let handle = Handle::new(
+fn open_session() -> Result<Handle> {
+    let raw = unsafe {
+        WinHttpOpen(
+            wide("KeyMint").as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        )
+    };
+    if !raw.is_null() {
+        return Ok(Handle(raw));
+    }
+    let error = io::Error::last_os_error();
+    let code = error.raw_os_error();
+    // Fall back to DEFAULT_PROXY on older Windows versions that reject AUTOMATIC_PROXY.
+    if super::should_fallback_proxy(code) {
+        return Handle::new(
             unsafe {
                 WinHttpOpen(
                     wide("KeyMint").as_ptr(),
-                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                     null(),
                     null(),
                     0,
                 )
             },
             "初始化网络",
-        )?;
+        );
+    }
+    Err(format_network_error(
+        "初始化网络",
+        code,
+        &error.to_string(),
+    ))
+}
+
+impl Client {
+    pub(super) fn open() -> Result<Self> {
+        Self::open_with_timeouts(5000, 5000, 8000, 15000)
+    }
+
+    pub(super) fn open_with_timeouts(
+        resolve_ms: i32,
+        connect_ms: i32,
+        send_ms: i32,
+        receive_ms: i32,
+    ) -> Result<Self> {
+        let handle = open_session()?;
         check(
-            unsafe { WinHttpSetTimeouts(handle.0, 5000, 5000, 8000, 15000) },
+            unsafe { WinHttpSetTimeouts(handle.0, resolve_ms, connect_ms, send_ms, receive_ms) },
             "设置网络超时",
         )?;
         Ok(Self(handle))
@@ -246,26 +275,74 @@ impl Client {
     }
 }
 
-pub(super) fn free(lines: &[String], cancel: &Cancel) -> Result<Vec<String>> {
-    let client = Client::open()?;
-    let url = translate_url(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=zh-CN&dt=t",
-    )?;
-    let deadline = Instant::now() + Duration::from_secs(60);
+fn free_with_provider(
+    client: &Client,
+    provider: FreeProvider,
+    lines: &[String],
+    cancel: &Cancel,
+) -> Result<Vec<String>> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let url = match provider {
+        FreeProvider::Volcengine => {
+            translate_url("https://translate.volcengine.com/crx/translate/v1/")?
+        }
+        FreeProvider::MyMemory => {
+            translate_url("https://api.mymemory.translated.net/get?langpair=en%7Czh-CN")?
+        }
+        FreeProvider::Google => translate_url(
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=zh-CN&dt=t",
+        )?,
+    };
     lines
         .iter()
         .map(|line| {
+            cancel.check()?;
             if Instant::now() >= deadline {
-                return Err("免配在线翻译超时，请缩小选区后重试。".into());
+                return Err("请求超时。".into());
             }
-            if line.len() > 2400 {
-                return Err("免配在线翻译的单行文字过长，请分区翻译。".into());
+            let max_len = if provider == FreeProvider::MyMemory {
+                480
+            } else {
+                2400
+            };
+            if line.len() > max_len {
+                return Err("单行文字过长。".into());
             }
-            let mut request = url.clone();
-            request.query_pairs_mut().append_pair("q", line);
-            protocol::parse_free(&client.json(&request, None, cancel)?)
+            match provider {
+                FreeProvider::Volcengine => {
+                    let body = json!({
+                        "source_language": "en",
+                        "target_language": "zh",
+                        "text": line
+                    })
+                    .to_string();
+                    let bytes = client.json(
+                        &url,
+                        Some(("Content-Type: application/json\r\n", body.as_bytes())),
+                        cancel,
+                    )?;
+                    protocol::parse_volcengine(&bytes)
+                }
+                FreeProvider::MyMemory => {
+                    let mut request = url.clone();
+                    request.query_pairs_mut().append_pair("q", line);
+                    protocol::parse_mymemory(&client.json(&request, None, cancel)?)
+                }
+                FreeProvider::Google => {
+                    let mut request = url.clone();
+                    request.query_pairs_mut().append_pair("q", line);
+                    protocol::parse_free(&client.json(&request, None, cancel)?)
+                }
+            }
         })
         .collect()
+}
+
+pub(super) fn free(lines: &[String], cancel: &Cancel) -> Result<Vec<String>> {
+    let client = Client::open_with_timeouts(3000, 3000, 4000, 6000)?;
+    translate_free_with(lines, cancel, &FreeProvider::ORDER, |provider, lines, cancel| {
+        free_with_provider(&client, provider, lines, cancel)
+    })
 }
 
 pub(super) fn custom(

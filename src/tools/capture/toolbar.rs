@@ -1,11 +1,48 @@
+#[cfg(windows)]
 use super::{live_text::DisplayLayer, overlay::*};
+#[cfg(windows)]
 use super::*;
+#[cfg(windows)]
 use crate::stroke::Stroke;
+#[cfg(windows)]
 use mica::{inset, ACTIVE, EDGE, HOVER, SECONDARY};
+#[cfg(windows)]
 use std::f32::consts::FRAC_PI_2;
+
+#[cfg(all(test, not(windows)))]
+use crate::{capture_live_text::DisplayLayer, core::gfx::Area};
+#[cfg(windows)]
+use marks::Tool as DrawTool;
+#[cfg(all(test, not(windows)))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawTool {
+    Select,
+    Rect,
+    Arrow,
+    Line,
+    Pen,
+    Text,
+    Mosaic,
+}
+#[cfg(all(test, not(windows)))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Capture,
+    Ocr,
+}
+#[cfg(all(test, not(windows)))]
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+#[cfg(all(test, not(windows)))]
+const INK: u32 = rgb(27, 31, 36);
+#[cfg(all(test, not(windows)))]
+const WHITE: u32 = rgb(255, 255, 255);
+
 #[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum Button {
-    Tool(marks::Tool),
+    Tool(DrawTool),
     Undo,
     Save,
     Ocr,
@@ -14,6 +51,7 @@ pub enum Button {
     Pin,
     Scroll,
     Record,
+    Close,
     Copy,
     CopyAll,
     EditAll,
@@ -26,6 +64,10 @@ pub enum Button {
     Panel,
 }
 use Button::*;
+const CLOSE_RED: u32 = rgb(0xE5, 0x48, 0x4D);
+#[cfg(windows)]
+const CLOSE_HOVER: u32 = rgb(253, 232, 233);
+#[cfg(windows)]
 const SWATCHES: [u32; 8] = [
     rgb(239, 68, 68),
     rgb(245, 158, 11),
@@ -36,14 +78,14 @@ const SWATCHES: [u32; 8] = [
     INK,
     WHITE,
 ];
-const TOP: [Button; 15] = [
-    Tool(marks::Tool::Select),
-    Tool(marks::Tool::Rect),
-    Tool(marks::Tool::Arrow),
-    Tool(marks::Tool::Line),
-    Tool(marks::Tool::Pen),
-    Tool(marks::Tool::Text),
-    Tool(marks::Tool::Mosaic),
+const TOP: [Button; 16] = [
+    Tool(DrawTool::Select),
+    Tool(DrawTool::Rect),
+    Tool(DrawTool::Arrow),
+    Tool(DrawTool::Line),
+    Tool(DrawTool::Pen),
+    Tool(DrawTool::Text),
+    Tool(DrawTool::Mosaic),
     Undo,
     Ocr,
     Translate,
@@ -51,68 +93,162 @@ const TOP: [Button; 15] = [
     Scroll,
     Record,
     Save,
+    Close,
     Copy,
 ];
+const TOP_DIVIDERS: [usize; 3] = [7, 8, 13];
+const LIVE_TRANSLATION_SPECS: [(Button, i32); 6] = [
+    (CopyAll, 78),
+    (EditAll, 78),
+    (Layer(DisplayLayer::Translation), 54),
+    (Layer(DisplayLayer::Original), 54),
+    (Layer(DisplayLayer::Bilingual), 54),
+    (ExitLiveText, 78),
+];
+const LIVE_OCR_SPECS: [(Button, i32); 4] = [
+    (CopyAll, 78),
+    (EditAll, 78),
+    (Translate, 82),
+    (ExitLiveText, 78),
+];
+
+fn px(n: i32, scale: f64) -> i32 {
+    (f64::from(n) * scale).round() as i32
+}
+
+fn live_specs(show_translation: bool) -> &'static [(Button, i32)] {
+    if show_translation {
+        &LIVE_TRANSLATION_SPECS
+    } else {
+        &LIVE_OCR_SPECS
+    }
+}
+
+fn build_live_row(
+    monitor: Area,
+    anchor: Area,
+    scale: f64,
+    show_translation: bool,
+) -> (Area, Vec<(Button, Area)>, Vec<Area>) {
+    let pad = px(4, scale);
+    let h_btn = px(32, scale);
+    let h = h_btn + 2 * pad;
+    let selection_gap = px(12, scale);
+    let specs = live_specs(show_translation);
+    let div_indices = [2, specs.len() - 1];
+    let raw_w = specs.iter().map(|&(_, w)| px(w, scale)).sum::<i32>() + 6 * pad;
+    let x = (anchor.x + (anchor.w - raw_w) / 2)
+        .clamp(monitor.x, (monitor.x + monitor.w - raw_w).max(monitor.x));
+    let y = if anchor.y + anchor.h + selection_gap + h <= monitor.y + monitor.h {
+        anchor.y + anchor.h + selection_gap
+    } else if anchor.y - selection_gap - h >= monitor.y {
+        anchor.y - selection_gap - h
+    } else {
+        monitor.y + (monitor.h - h).max(0)
+    };
+    let mut items = Vec::with_capacity(specs.len());
+    let mut dividers = Vec::new();
+    let mut bx = x + pad;
+    for (i, &(b, width)) in specs.iter().enumerate() {
+        let bw = px(width, scale);
+        if div_indices.contains(&i) {
+            dividers.push(Area {
+                x: bx + pad,
+                y: y + 2 * pad,
+                w: 1,
+                h: h_btn - 2 * pad,
+            });
+            bx += 2 * pad;
+        }
+        items.push((
+            b,
+            Area {
+                x: bx,
+                y: y + pad,
+                w: bw,
+                h: h_btn,
+            },
+        ));
+        bx += bw;
+    }
+    (Area { x, y, w: raw_w, h }, items, dividers)
+}
+
+fn build_top_row(
+    monitor: Area,
+    anchor: Area,
+    scale: f64,
+    secondary_width: i32,
+    secondary_height: i32,
+) -> (Area, i32, i32, i32, Vec<(Button, Area)>, Vec<Area>) {
+    let pad = px(4, scale);
+    let step = px(35, scale)
+        .min((monitor.w - 8 * pad) / TOP.len() as i32)
+        .max(1);
+    let small = (step * 2 / 3).max(1);
+    let gap = px(5, scale);
+    let selection_gap = px(12, scale);
+    let w = step * TOP.len() as i32 + 8 * pad;
+    let h = step + 2 * pad;
+    let x = (anchor.x + (anchor.w - w) / 2).clamp(
+        monitor.x,
+        (monitor.x + monitor.w - w.max(secondary_width)).max(monitor.x),
+    );
+    let total = h + if secondary_height > 0 {
+        gap + secondary_height
+    } else {
+        0
+    };
+    let y = if anchor.y + anchor.h + selection_gap + total <= monitor.y + monitor.h {
+        anchor.y + anchor.h + selection_gap
+    } else if anchor.y - selection_gap - total >= monitor.y {
+        anchor.y - selection_gap - total
+    } else {
+        monitor.y + (monitor.h - total).max(0)
+    };
+    let first = Area { x, y, w, h };
+    let mut items = Vec::with_capacity(25);
+    let mut dividers = Vec::new();
+    let mut bx = x + pad;
+    for (i, b) in TOP.into_iter().enumerate() {
+        if TOP_DIVIDERS.contains(&i) {
+            dividers.push(Area {
+                x: bx + pad,
+                y: y + 2 * pad,
+                w: 1,
+                h: step - 2 * pad,
+            });
+            bx += 2 * pad;
+        }
+        items.push((
+            b,
+            Area {
+                x: bx,
+                y: y + pad,
+                w: step,
+                h: step,
+            },
+        ));
+        bx += step;
+    }
+    (first, pad, small, gap, items, dividers)
+}
+
+#[cfg(windows)]
 struct Layout {
     rows: Vec<Area>,
     items: Vec<(Button, Area)>,
     dividers: Vec<Area>,
 }
+#[cfg(windows)]
 impl Overlay {
     fn live_toolbar(&self, a: Area) -> Layout {
-        let m = self.monitor;
-        let pad = self.u(4);
-        let h_btn = self.u(32);
-        let h = h_btn + 2 * pad;
-        let selection_gap = self.u(12);
         let session = self.live_text.session().unwrap();
         let a = session.card_area().unwrap_or(a);
-        let specs: &[(Button, i32)] = if session.show_translation {
-            &[
-                (CopyAll, 78), (EditAll, 78), (Layer(DisplayLayer::Translation), 54),
-                (Layer(DisplayLayer::Original), 54), (Layer(DisplayLayer::Bilingual), 54),
-                (ExitLiveText, 78),
-            ]
-        } else {
-            &[(CopyAll, 78), (EditAll, 78), (Translate, 82), (ExitLiveText, 78)]
-        };
-        let div_indices = [2, specs.len() - 1];
-        let raw_w = specs.iter().map(|&(_, w)| self.u(w)).sum::<i32>() + 6 * pad;
-        let x = (a.x + (a.w - raw_w) / 2).clamp(m.x, (m.x + m.w - raw_w).max(m.x));
-        let y = if a.y + a.h + selection_gap + h <= m.y + m.h {
-            a.y + a.h + selection_gap
-        } else if a.y - selection_gap - h >= m.y {
-            a.y - selection_gap - h
-        } else {
-            m.y + (m.h - h).max(0)
-        };
-        let mut items = Vec::with_capacity(specs.len());
-        let mut dividers = Vec::new();
-        let mut bx = x + pad;
-        for (i, &(b, width)) in specs.iter().enumerate() {
-            let bw = self.u(width);
-            if div_indices.contains(&i) {
-                dividers.push(Area {
-                    x: bx + pad,
-                    y: y + 2 * pad,
-                    w: 1,
-                    h: h_btn - 2 * pad,
-                });
-                bx += 2 * pad;
-            }
-            items.push((
-                b,
-                Area {
-                    x: bx,
-                    y: y + pad,
-                    w: bw,
-                    h: h_btn,
-                },
-            ));
-            bx += bw;
-        }
+        let (row, items, dividers) =
+            build_live_row(self.monitor, a, self.scale, session.show_translation);
         Layout {
-            rows: vec![Area { x, y, w: raw_w, h }],
+            rows: vec![row],
             items,
             dividers,
         }
@@ -126,62 +262,26 @@ impl Overlay {
         let pad = self.u(4);
         let step = self.u(35).min((m.w - 8 * pad) / TOP.len() as i32).max(1);
         let small = (step * 2 / 3).max(1);
-        let gap = self.u(5);
-        let selection_gap = self.u(12);
-        let w = step * TOP.len() as i32 + 8 * pad;
-        let h = step + 2 * pad;
-        let mosaic = self.tool == marks::Tool::Mosaic;
-        let show_options = self.tool != marks::Tool::Select;
+        let mosaic = self.tool == DrawTool::Mosaic;
+        let show_options = self.tool != DrawTool::Select;
         let mode_width = if mosaic { 4 * small } else { 0 };
         let secondary_width = if show_options {
             13 * small + 6 * pad + mode_width
         } else {
             0
         };
-        let x = (a.x + (a.w - w) / 2).clamp(m.x, (m.x + m.w - w.max(secondary_width)).max(m.x));
-        let total = h + if show_options {
-            gap + small + 2 * pad
-        } else {
-            0
-        };
-        let y = if a.y + a.h + selection_gap + total <= m.y + m.h {
-            a.y + a.h + selection_gap
-        } else if a.y - selection_gap - total >= m.y {
-            a.y - selection_gap - total
-        } else {
-            m.y + (m.h - total).max(0)
-        };
-        let first = Area { x, y, w, h };
+        let secondary_height = if show_options { small + 2 * pad } else { 0 };
+        let (first, pad, small, gap, mut items, mut dividers) =
+            build_top_row(m, a, self.scale, secondary_width, secondary_height);
+        let x = first.x;
+        let y = first.y;
+        let h = first.h;
         let second = Area {
             x,
             y: y + h + gap,
             w: secondary_width,
-            h: small + 2 * pad,
+            h: secondary_height,
         };
-        let mut items = Vec::with_capacity(24);
-        let mut dividers = Vec::new();
-        let mut bx = x + pad;
-        for (i, b) in TOP.into_iter().enumerate() {
-            if [7, 8, 13].contains(&i) {
-                dividers.push(Area {
-                    x: bx + pad,
-                    y: y + 2 * pad,
-                    w: 1,
-                    h: step - 2 * pad,
-                });
-                bx += 2 * pad;
-            }
-            items.push((
-                b,
-                Area {
-                    x: bx,
-                    y: y + pad,
-                    w: step,
-                    h: step,
-                },
-            ));
-            bx += step;
-        }
         if mosaic {
             for (i, brush) in [false, true].into_iter().enumerate() {
                 items.push((
@@ -277,7 +377,13 @@ impl Overlay {
                 frame.rounded(
                     inset(r, 1),
                     self.u(7),
-                    if active { ACTIVE } else { HOVER },
+                    if active {
+                        ACTIVE
+                    } else if b == Close {
+                        CLOSE_HOVER
+                    } else {
+                        HOVER
+                    },
                     1.,
                     None,
                 );
@@ -314,11 +420,11 @@ impl Overlay {
                 ExitLiveText => label(dc, r, "退出识字", INK),
                 Translate if self.live_text.is_ready() => label(dc, r, "翻译 (T)", SECONDARY),
                 MosaicMode(brush) => label(dc, r, if brush { "涂抹" } else { "框选" }, INK),
-                Size(i) if self.tool == marks::Tool::Text => {
+                Size(i) if self.tool == DrawTool::Text => {
                     label(dc, r, ["16", "24", "36"][i], INK)
                 }
                 Size(i) => {
-                    let mosaic = self.tool == marks::Tool::Mosaic;
+                    let mosaic = self.tool == DrawTool::Mosaic;
                     let h = self.u(if mosaic { [4, 7, 10] } else { [2, 4, 6] }[i]);
                     frame.rounded(
                         center(if mosaic { h } else { self.u(14) }, h),
@@ -348,6 +454,7 @@ impl Overlay {
                         b,
                         match b {
                             Copy => TEAL,
+                            Close => CLOSE_RED,
                             Translate => SECONDARY,
                             _ => INK,
                         },
@@ -389,15 +496,14 @@ impl Overlay {
 }
 
 fn hint(b: Button, mode: Mode) -> Option<&'static str> {
-    use marks::Tool as T;
     Some(match b {
-        Tool(T::Select) => "框选",
-        Tool(T::Rect) => "矩形",
-        Tool(T::Arrow) => "箭头",
-        Tool(T::Line) => "直线",
-        Tool(T::Pen) => "画笔",
-        Tool(T::Text) => "文字 (A)",
-        Tool(T::Mosaic) => "马赛克",
+        Tool(DrawTool::Select) => "框选",
+        Tool(DrawTool::Rect) => "矩形",
+        Tool(DrawTool::Arrow) => "箭头",
+        Tool(DrawTool::Line) => "直线",
+        Tool(DrawTool::Pen) => "画笔",
+        Tool(DrawTool::Text) => "文字 (A)",
+        Tool(DrawTool::Mosaic) => "马赛克",
         Undo => "撤销 (Ctrl+Z)",
         Ocr if mode == Mode::Ocr => "识字 (R / Enter)",
         Ocr => "识字 (R)",
@@ -406,6 +512,7 @@ fn hint(b: Button, mode: Mode) -> Option<&'static str> {
         Scroll => "长截图 (L)",
         Record => "切换录屏",
         Save => "保存 (Ctrl+S)",
+        Close => "退出截图 (Esc)",
         Copy if mode == Mode::Ocr => "复制 (Ctrl+C)",
         Copy => "复制 (Ctrl+C / Enter)",
         CopyAll => "复制当前视图全文 (Ctrl+C)",
@@ -417,20 +524,20 @@ fn hint(b: Button, mode: Mode) -> Option<&'static str> {
     })
 }
 
+#[cfg(windows)]
 unsafe fn draw_icon(frame: &Surface, r: Area, b: Button, color: u32) {
-    use marks::Tool as T;
     let palette;
     let paths: &[&[(f32, f32)]] = match b {
-        Tool(T::Select) => &[
+        Tool(DrawTool::Select) => &[
             &[(3., 8.), (3., 3.), (8., 3.)],
             &[(16., 3.), (21., 3.), (21., 8.)],
             &[(21., 16.), (21., 21.), (16., 21.)],
             &[(8., 21.), (3., 21.), (3., 16.)],
         ],
-        Tool(T::Rect) => &[&[(3., 5.), (21., 5.), (21., 19.), (3., 19.), (3., 5.)]],
-        Tool(T::Arrow) => &[&[(4., 20.), (20., 4.), (12., 4.)], &[(20., 4.), (20., 12.)]],
-        Tool(T::Line) => &[&[(4., 20.), (20., 4.)]],
-        Tool(T::Pen) => &[
+        Tool(DrawTool::Rect) => &[&[(3., 5.), (21., 5.), (21., 19.), (3., 19.), (3., 5.)]],
+        Tool(DrawTool::Arrow) => &[&[(4., 20.), (20., 4.), (12., 4.)], &[(20., 4.), (20., 12.)]],
+        Tool(DrawTool::Line) => &[&[(4., 20.), (20., 4.)]],
+        Tool(DrawTool::Pen) => &[
             &[
                 (3., 21.),
                 (5., 14.),
@@ -441,12 +548,12 @@ unsafe fn draw_icon(frame: &Surface, r: Area, b: Button, color: u32) {
             ],
             &[(13., 6.), (18., 11.)],
         ],
-        Tool(T::Text) => &[
+        Tool(DrawTool::Text) => &[
             &[(4., 5.), (20., 5.)],
             &[(12., 5.), (12., 20.)],
             &[(9., 20.), (15., 20.)],
         ],
-        Tool(T::Mosaic) => &[
+        Tool(DrawTool::Mosaic) => &[
             &[(4., 5.), (9., 5.)],
             &[(14., 5.), (19., 5.)],
             &[(9., 12.), (14., 12.)],
@@ -511,6 +618,7 @@ unsafe fn draw_icon(frame: &Surface, r: Area, b: Button, color: u32) {
             &[(8., 3.), (8., 9.), (15., 9.), (15., 3.)],
             &[(7., 21.), (7., 14.), (17., 14.), (17., 21.)],
         ],
+        Close => &[&[(6., 6.), (18., 18.)], &[(18., 6.), (6., 18.)]],
         Copy => &[&[(4., 12.), (9., 17.), (20., 6.)]],
         Choose => {
             palette = palette_outline();
@@ -535,7 +643,11 @@ unsafe fn draw_icon(frame: &Surface, r: Area, b: Button, color: u32) {
         _ => return,
     };
     let scale = r.w as f32 / 24.;
-    let radius = if b == Copy { 1.4 } else { 0.9 };
+    let radius = if matches!(b, Copy | Close) {
+        1.4
+    } else {
+        0.9
+    };
     let arc = (b == Undo).then_some(Stroke::Arc((15., 14.), 6., -FRAC_PI_2, FRAC_PI_2));
     frame.raster(r, color, |x, y| {
         let mut count = 0;
@@ -563,6 +675,7 @@ unsafe fn draw_icon(frame: &Surface, r: Area, b: Button, color: u32) {
     });
 }
 
+#[cfg(windows)]
 fn palette_outline() -> Vec<(f32, f32)> {
     // Joined cubic Béziers follow the outer edge and the thumb recess.
     let curves = [
@@ -589,10 +702,12 @@ fn palette_outline() -> Vec<(f32, f32)> {
     points
 }
 
+#[cfg(windows)]
 fn mix(background: u8, foreground: u8, alpha: u32) -> u8 {
     ((background as u32 * (255 - alpha) + foreground as u32 * alpha + 127) / 255) as u8
 }
 
+#[cfg(windows)]
 unsafe fn frost(frame: &Surface, r: Area, radius: i32, blur: i32) {
     GdiFlush();
     let pixels = std::slice::from_raw_parts_mut(frame.bits, (frame.w * frame.h) as usize * 4);
@@ -638,6 +753,91 @@ unsafe fn frost(frame: &Surface, r: Area, radius: i32, blur: i32) {
                     tinted,
                     (coverage * 255.).round() as u32,
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_button_sits_immediately_left_of_copy_with_red_color_and_tooltip() {
+        assert_eq!(TOP.len(), 16);
+        assert_eq!(TOP[13], Save);
+        assert_eq!(TOP[14], Close);
+        assert_eq!(TOP[15], Copy);
+        assert_eq!(TOP_DIVIDERS, [7, 8, 13]);
+        assert_eq!(CLOSE_RED, rgb(0xE5, 0x48, 0x4D));
+        assert_eq!(hint(Close, Mode::Capture), Some("退出截图 (Esc)"));
+        assert_eq!(hint(Close, Mode::Ocr), Some("退出截图 (Esc)"));
+    }
+
+    #[test]
+    fn top_toolbar_geometry_is_aligned_and_clamped_across_scales() {
+        let monitor = Area { x: 0, y: 0, w: 1920, h: 1080 };
+        for scale in [1.0, 1.5] {
+            let sel = Area { x: 400, y: 200, w: 600, h: 400 };
+            let (row, pad, _, _, items, dividers) = build_top_row(monitor, sel, scale, 0, 0);
+            assert_eq!(items.len(), TOP.len());
+            assert_eq!(dividers.len(), TOP_DIVIDERS.len());
+            let last = items.last().unwrap().1;
+            assert_eq!(last.x + last.w + pad, row.x + row.w);
+            assert_eq!(items[0].1.x, row.x + pad);
+            for pair in items.windows(2) {
+                assert!(pair[0].1.x + pair[0].1.w <= pair[1].1.x);
+            }
+            for (b, r) in &items {
+                assert!(r.x >= row.x && r.x + r.w <= row.x + row.w);
+                assert!(r.y >= row.y && r.y + r.h <= row.y + row.h);
+                if *b == Close {
+                    let copy = items[15].1;
+                    assert_eq!(r.x + r.w, copy.x);
+                    assert_eq!(r.y, copy.y);
+                }
+            }
+            for d in &dividers {
+                assert!(d.x > row.x && d.x + d.w < row.x + row.w);
+                assert!(d.y >= row.y && d.y + d.h <= row.y + row.h);
+            }
+            assert!(row.x >= monitor.x && row.x + row.w <= monitor.x + monitor.w);
+            assert!(row.y >= monitor.y && row.y + row.h <= monitor.y + monitor.h);
+        }
+
+        // Near bottom edge flips above selection; narrow monitor scales down cleanly.
+        let bottom_sel = Area { x: 10, y: 1020, w: 300, h: 50 };
+        let (flipped, _, _, _, _, _) = build_top_row(monitor, bottom_sel, 1.0, 0, 0);
+        assert!(flipped.y + flipped.h <= bottom_sel.y);
+        assert!(flipped.x >= monitor.x);
+
+        let narrow = Area { x: 0, y: 0, w: 400, h: 300 };
+        let (row, pad, _, _, items, dividers) =
+            build_top_row(narrow, Area { x: 0, y: 0, w: 200, h: 100 }, 1.0, 0, 0);
+        assert_eq!(items.last().unwrap().1.x + items.last().unwrap().1.w + pad, row.x + row.w);
+        assert_eq!(dividers.len(), 3);
+        assert!(row.x + row.w <= narrow.w);
+    }
+
+    #[test]
+    fn live_toolbar_geometry_matches_button_widths_and_dividers() {
+        let monitor = Area { x: 0, y: 0, w: 1920, h: 1080 };
+        let sel = Area { x: 500, y: 300, w: 500, h: 250 };
+        for show_translation in [false, true] {
+            for scale in [1.0, 1.5] {
+                let (row, items, dividers) = build_live_row(monitor, sel, scale, show_translation);
+                let pad = px(4, scale);
+                assert_eq!(items.len(), live_specs(show_translation).len());
+                assert_eq!(dividers.len(), 2);
+                let last = items.last().unwrap().1;
+                assert_eq!(last.x + last.w + pad, row.x + row.w);
+                assert_eq!(items[0].1.x, row.x + pad);
+                for pair in items.windows(2) {
+                    assert!(pair[0].1.x + pair[0].1.w <= pair[1].1.x);
+                }
+                for d in &dividers {
+                    assert!(d.x > row.x && d.x + d.w < row.x + row.w);
+                }
             }
         }
     }

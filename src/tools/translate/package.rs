@@ -652,38 +652,94 @@ pub(crate) fn remove() -> Result<()> {
     remove_at(&root()?)
 }
 
+const DEFAULT_PACKAGE_URLS: &[&str] = &[
+    "https://ghfast.top/https://github.com/Beicheng-yang/KeyMint/releases/latest/download/KeyMint-translate-en-zh.zip",
+    "https://gh-proxy.com/https://github.com/Beicheng-yang/KeyMint/releases/latest/download/KeyMint-translate-en-zh.zip",
+    "https://ghproxy.net/https://github.com/Beicheng-yang/KeyMint/releases/latest/download/KeyMint-translate-en-zh.zip",
+    "https://github.com/Beicheng-yang/KeyMint/releases/latest/download/KeyMint-translate-en-zh.zip",
+];
+
+fn download_candidates(custom: &str) -> Result<Vec<url::Url>> {
+    use crate::core::config::translate_url;
+    let custom = custom.trim();
+    if !custom.is_empty() {
+        let url = translate_url(custom)?;
+        if url.scheme() != "https" {
+            return Err("离线包下载地址必须使用 HTTPS。".into());
+        }
+        return Ok(vec![url]);
+    }
+    DEFAULT_PACKAGE_URLS
+        .iter()
+        .map(|raw| translate_url(raw))
+        .collect()
+}
+
+fn format_download_error(failures: &[(String, String)]) -> String {
+    if failures.is_empty() {
+        return "离线包下载失败：没有可用的下载源，请检查网络或使用本地导入。".into();
+    }
+    if failures.len() == 1 {
+        let (source, err) = &failures[0];
+        return format!(
+            "离线包下载失败（{source}）：{err}。请检查网络或系统代理，也可使用「导入 ZIP / 导入目录」。"
+        );
+    }
+    let summary = failures
+        .iter()
+        .map(|(source, err)| format!("{source}：{err}"))
+        .collect::<Vec<_>>()
+        .join("；");
+    format!(
+        "所有离线包下载源均失败（{summary}）。请检查网络或系统代理，也可使用「导入 ZIP / 导入目录」。"
+    )
+}
+
 #[cfg(windows)]
 pub(crate) fn download(
     config: &crate::core::config::TranslateConfig,
     cancel: &Cancel,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<()> {
-    use crate::core::config::{translate_url, TranslateMode};
+    use crate::core::config::TranslateMode;
+    use std::io::{Seek, SeekFrom};
     if config.mode == TranslateMode::OfflineLocal {
         return Err("离线模式禁止联网下载，请导入本地包。".into());
     }
-    const DEFAULT_URL: &str = "https://github.com/Beicheng-yang/KeyMint/releases/latest/download/KeyMint-translate-en-zh.zip";
-    let url = translate_url(if config.package_url.is_empty() {
-        DEFAULT_URL
-    } else {
-        &config.package_url
-    })?;
+    let candidates = download_candidates(&config.package_url)?;
     let root = root()?;
     let _directory = store_directory(&root)?;
-    let archive = tempfile::NamedTempFile::new_in(&root).map_err(io_err)?;
-    let mut writer = archive.as_file();
-    super::http::Client::open()?.transfer(
-        &url,
-        None,
-        true,
-        LIMIT,
-        cancel,
-        |chunk, read, total| {
+    let client = super::http::Client::open()?;
+    let mut archive = tempfile::NamedTempFile::new_in(&root).map_err(io_err)?;
+    let mut failures = Vec::new();
+    let mut downloaded = false;
+    for url in candidates {
+        cancel.check()?;
+        let writer = archive.as_file_mut();
+        writer.set_len(0).map_err(io_err)?;
+        writer.seek(SeekFrom::Start(0)).map_err(io_err)?;
+        if !failures.is_empty() {
+            progress(0, None);
+        }
+        match client.transfer(&url, None, true, LIMIT, cancel, |chunk, read, total| {
             writer.write_all(chunk).map_err(io_err)?;
             progress(read, total);
             Ok(())
-        },
-    )?;
+        }) {
+            Ok(()) => {
+                downloaded = true;
+                break;
+            }
+            Err(err) => {
+                cancel.check()?;
+                let host = url.host_str().unwrap_or("未知源").to_owned();
+                failures.push((host, err));
+            }
+        }
+    }
+    if !downloaded {
+        return Err(format_download_error(&failures));
+    }
     // Reopen after dropping the exclusive writer handle on Windows.
     let archive = archive.into_temp_path();
     super::helper::stop()?;
@@ -821,6 +877,32 @@ mod tests {
             .unwrap()
             .retiring
             .is_none());
+    }
+
+    #[test]
+    fn download_candidates_prefer_mirrors_and_respect_custom_url() {
+        let defaults = download_candidates("").unwrap();
+        assert!(defaults.len() >= 3);
+        let hosts: Vec<_> = defaults.iter().filter_map(|u| u.host_str()).collect();
+        assert_eq!(hosts[0], "ghfast.top");
+        assert_eq!(hosts[1], "gh-proxy.com");
+        assert_eq!(hosts[2], "ghproxy.net");
+        assert_eq!(*hosts.last().unwrap(), "github.com");
+
+        let custom = download_candidates("  https://example.com/custom.zip  ").unwrap();
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].as_str(), "https://example.com/custom.zip");
+
+        assert!(download_candidates("http://example.com/insecure.zip").is_err());
+
+        let single = format_download_error(&[("example.com".into(), "连接超时".into())]);
+        assert!(single.contains("example.com") && single.contains("导入 ZIP"));
+        let multi = format_download_error(&[
+            ("ghfast.top".into(), "域名解析失败".into()),
+            ("github.com".into(), "连接中断".into()),
+        ]);
+        assert!(multi.contains("ghfast.top") && multi.contains("github.com"));
+        assert!(multi.contains("导入 ZIP"));
     }
 
     #[test]

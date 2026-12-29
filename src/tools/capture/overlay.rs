@@ -932,6 +932,7 @@ pub(crate) unsafe fn monitor_at(p: POINT, x: i32, y: i32, w: i32, h: i32) -> Are
 }
 pub(super) enum CaptureAction {
     Copy,
+    Close,
     Save,
     Ocr,
     Translate,
@@ -1346,6 +1347,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                             ui.strokes.pop();
                         }
                         Button::Save => action = Some(CaptureAction::Save),
+                        Button::Close => action = Some(CaptureAction::Close),
                         Button::Copy => action = Some(CaptureAction::Copy),
                         Button::Pin => action = Some(CaptureAction::Pin),
                         Button::Scroll => action = Some(CaptureAction::Scroll),
@@ -1658,6 +1660,11 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                     } else {
                         Ok(false)
                     }
+                }
+                CaptureAction::Close => {
+                    KillTimer(hwnd, COPY_TIMER);
+                    ui.exit_live_text(hwnd);
+                    Ok(true)
                 }
                 CaptureAction::ExitLiveText => {
                     ui.exit_live_text(hwnd);

@@ -38,6 +38,9 @@ mod capture_live_text;
 #[path = "tools/capture/shortcuts.rs"]
 mod capture_shortcuts;
 #[cfg(all(test, not(windows)))]
+#[path = "tools/capture/toolbar.rs"]
+mod capture_toolbar;
+#[cfg(all(test, not(windows)))]
 #[path = "tools/ocr/copy_selection.rs"]
 mod ocr_copy_selection;
 #[cfg(all(test, not(windows)))]
