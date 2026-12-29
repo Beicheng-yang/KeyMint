@@ -16,7 +16,7 @@
 
 ## 下载与运行
 
-1. **下载**：前往 [GitHub Releases](https://github.com/Beicheng-yang/KeyMint/releases) 下载最新的单文件可执行程序（如 `KeyMint-1.3.1.exe`）。
+1. **下载**：前往 [GitHub Releases](https://github.com/Beicheng-yang/KeyMint/releases) 下载最新的单文件可执行程序（如 `KeyMint-1.4.0.exe`）。
 2. **系统要求**：Windows 10（1809 / 22H2）或 Windows 11（x64）。无需安装 VC++、MinGW 或 .NET 运行库（录屏与剪辑按需动态调用系统 Media Foundation / WASAPI 组件）。
 3. **首次启动与常驻**：
    - 双击 EXE 即可运行，程序常驻任务栏通知区域（托盘）。
