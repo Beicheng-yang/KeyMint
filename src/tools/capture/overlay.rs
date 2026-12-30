@@ -1,11 +1,20 @@
 use super::{
     lens::{footprint, LensCache, LensLayout},
-    live_text::{self, LiveTextSession, LiveTextState, TextSelection},
+    live_text::{
+        self, DisplayLayer, LiveTextSession, LiveTextState, TextSelection, TranslationJob,
+        TranslationText,
+    },
     save_name::{default_filename, CaptureKind},
     shortcuts::{self, Shortcut},
     *,
 };
-use crate::tools::{clipboard::monitor::{self, CopyReply}, translate};
+use crate::{
+    core::config::Config,
+    tools::{
+        clipboard::monitor::{self, CopyReply},
+        translate,
+    },
+};
 use std::{
     sync::{mpsc, Arc},
     time::{Duration, Instant},
@@ -84,6 +93,7 @@ pub(super) const COPY_TIMER: usize = 101;
 const NOTICE_TIMER: usize = 102;
 const OCR_ANIM_TIMER: usize = 103;
 const OCR_DONE: u32 = WM_APP + 101;
+const TRANSLATE_DONE: u32 = WM_APP + 102;
 
 enum PendingCopy {
     Image(CopyReply),
@@ -290,7 +300,11 @@ pub(super) struct Overlay {
     pub(super) live_text: LiveTextState,
     ocr_session: u64,
     selection_revision: u64,
+    translation_request: u64,
     pending_ocr: Option<(u64, u64, ocr::PendingOcr)>,
+    pending_translation: Option<(TranslationJob, translate::PendingTranslation)>,
+    pending_translate_after_ocr: bool,
+    translation_error: Option<(String, String)>,
     notice: Option<(String, Option<Instant>)>,
     loading_tick: u8,
     cursors: Cursors,
@@ -298,6 +312,9 @@ pub(super) struct Overlay {
 }
 impl Drop for Overlay {
     fn drop(&mut self) {
+        if let Some((_, pending)) = self.pending_translation.take() {
+            pending.cancel.cancel();
+        }
         unsafe {
             if !self.measure_dc.is_null() {
                 if !self.old_measure_font.is_null() {
@@ -379,6 +396,183 @@ impl Overlay {
             && self.adjustment.is_none()
             && self.editor.is_none()
             && !self.picking
+            && self.pending_translation.is_none()
+    }
+
+    unsafe fn cancel_translation(&mut self) {
+        self.translation_request = self.translation_request.wrapping_add(1);
+        if let Some((_, pending)) = self.pending_translation.take() {
+            pending.cancel.cancel();
+        }
+    }
+
+    unsafe fn start_translation(&mut self, hwnd: HWND) {
+        if self.pending_translation.is_some() {
+            return;
+        }
+        let Some((session_id, revision, source_lines)) = self
+            .live_text
+            .session()
+            .map(|s| (s.session_id, s.revision, s.source_lines()))
+        else {
+            return;
+        };
+        if source_lines.is_empty() {
+            self.translation_error = Some(("未识别到可翻译的文字。".into(), "翻译".into()));
+            if let Some(session) = self.live_text.session_mut() {
+                session.show_translation = true;
+            }
+            self.show_notice(hwnd, "未识别到可翻译的文字", Some(2600));
+            self.invalidate_all(hwnd);
+            return;
+        }
+        let config = match Config::load() {
+            Ok(config) => config.translate,
+            Err(err) => {
+                self.translation_error = Some((err.clone(), "配置读取失败".into()));
+                if let Some(session) = self.live_text.session_mut() {
+                    session.show_translation = true;
+                }
+                self.show_notice(hwnd, err, None);
+                self.invalidate_all(hwnd);
+                return;
+            }
+        };
+        let engine = translate::engine_label(config.mode, None);
+        self.translation_request = self.translation_request.wrapping_add(1);
+        let job = TranslationJob {
+            session: session_id,
+            revision,
+            request: self.translation_request,
+        };
+        let cancel = translate::Cancel::default();
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let target_hwnd = hwnd as usize;
+        if let Err(err) = std::thread::Builder::new()
+            .name("keymint-live-translate".into())
+            .spawn(move || {
+                let result = translate::lines(&config, &source_lines, &worker_cancel);
+                let _ = tx.send(result);
+                PostMessageW(target_hwnd as HWND, TRANSLATE_DONE, 0, 0);
+            })
+        {
+            let msg = format!("无法启动翻译线程：{err}");
+            self.translation_error = Some((msg.clone(), engine));
+            if let Some(session) = self.live_text.session_mut() {
+                session.show_translation = true;
+            }
+            self.show_notice(hwnd, msg, None);
+            self.invalidate_all(hwnd);
+            return;
+        }
+        if let Some(session) = self.live_text.session_mut() {
+            session.show_translation = true;
+        }
+        self.translation_error = None;
+        self.notice = None;
+        KillTimer(hwnd, NOTICE_TIMER);
+        self.pending_translation = Some((
+            job,
+            translate::PendingTranslation { cancel, rx, engine },
+        ));
+        self.loading_tick = 0;
+        SetTimer(hwnd, OCR_ANIM_TIMER, 220, None);
+        self.invalidate_all(hwnd);
+    }
+
+    unsafe fn handle_translate_done(&mut self, hwnd: HWND) {
+        let Some((_, pending)) = &self.pending_translation else {
+            return;
+        };
+        let Ok(result) = pending.rx.try_recv() else {
+            return;
+        };
+        let (job, pending) = self.pending_translation.take().unwrap();
+        let active = Some(TranslationJob {
+            session: self.ocr_session,
+            revision: self.selection_revision,
+            request: self.translation_request,
+        });
+        if !job.matches(active, self.ocr_session, self.selection_revision) {
+            return;
+        }
+        if !self.live_text.is_loading() {
+            KillTimer(hwnd, OCR_ANIM_TIMER);
+        }
+        let monitor = self.monitor;
+        let scale = self.scale;
+        match result {
+            Ok(output) => {
+                let engine = output.engine.clone();
+                let source = self
+                    .live_text
+                    .session()
+                    .map(LiveTextSession::source_lines)
+                    .unwrap_or_default();
+                let Some(text) = TranslationText::new(source, output.lines, output.engine) else {
+                    let msg = "译文行数与原文不一致，请重试或展开两栏查看。".to_owned();
+                    self.translation_error = Some((msg.clone(), engine));
+                    self.show_notice(hwnd, msg, None);
+                    self.invalidate_all(hwnd);
+                    return;
+                };
+                if let Some(session) = self.live_text.session_mut() {
+                    match session.set_translation(text, monitor, scale) {
+                        Ok(()) => {
+                            self.translation_error = None;
+                            self.clear_notice(hwnd);
+                        }
+                        Err(err) => {
+                            self.translation_error = Some((err.clone(), engine));
+                            self.show_notice(hwnd, err, None);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                self.translation_error = Some((err.clone(), pending.engine));
+                self.show_notice(hwnd, format!("翻译失败：{err}"), None);
+            }
+        }
+        let button = self
+            .selection
+            .filter(|_| !self.dragging)
+            .and_then(|a| self.hit(a, self.pointer));
+        let handle = self
+            .selection
+            .filter(|_| !self.dragging && button.is_none() && !self.picking)
+            .and_then(|a| Handle::hit(a, self.pointer, self.scale));
+        let cursor = self.cursor_at(self.pointer, button, handle);
+        self.set_cursor(hwnd, cursor);
+        self.invalidate_all(hwnd);
+    }
+
+    unsafe fn exit_translation(&mut self, hwnd: HWND) {
+        self.cancel_translation();
+        self.pending_translate_after_ocr = false;
+        self.translation_error = None;
+        if !self.live_text.is_loading() {
+            KillTimer(hwnd, OCR_ANIM_TIMER);
+            self.loading_tick = 0;
+        }
+        if let Some(session) = self.live_text.session_mut() {
+            session.exit_translation();
+        }
+        if self.notice.as_ref().is_some_and(|(_, deadline)| deadline.is_none()) {
+            self.clear_notice(hwnd);
+        }
+        let button = self
+            .selection
+            .filter(|_| !self.dragging)
+            .and_then(|a| self.hit(a, self.pointer));
+        let handle = self
+            .selection
+            .filter(|_| !self.dragging && button.is_none() && !self.picking)
+            .and_then(|a| Handle::hit(a, self.pointer, self.scale));
+        let cursor = self.cursor_at(self.pointer, button, handle);
+        self.set_cursor(hwnd, cursor);
+        self.invalidate_all(hwnd);
     }
 
     unsafe fn open_translate_window(&mut self, screen_x: i32, screen_y: i32, area: Area) -> Result<bool> {
@@ -390,11 +584,35 @@ impl Overlay {
         };
         let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
         if let Some(session) = self.live_text.session() {
-            translate::open_text(monitor, &session.png, session.source_lines())?;
+            let source_lines = session.source_lines();
+            let mut pending_engine = None;
+            let initial = if let Some(text) = &session.translation {
+                translate::InitialState::Ready {
+                    translated_lines: text.translated.clone(),
+                    engine: text.engine.clone(),
+                }
+            } else if let Some((_, pending)) = self.pending_translation.take() {
+                pending_engine = Some(pending.engine.clone());
+                translate::InitialState::Pending(pending)
+            } else if let Some((message, engine)) = &self.translation_error {
+                translate::InitialState::Error {
+                    message: message.clone(),
+                    engine: engine.clone(),
+                }
+            } else {
+                translate::InitialState::SourceOnly
+            };
+            if let Err(err) = translate::open_state(monitor, &session.png, source_lines, initial) {
+                if let Some(engine) = pending_engine {
+                    self.translation_error = Some((err.clone(), engine));
+                }
+                return Err(err);
+            }
             return Ok(true);
         }
         if self.live_text.is_loading() {
             if let Some((_, _, pending)) = self.pending_ocr.take() {
+                self.pending_translate_after_ocr = false;
                 self.live_text = LiveTextState::Idle;
                 translate::open_pending_ocr(monitor, pending)?;
                 return Ok(true);
@@ -414,6 +632,10 @@ impl Overlay {
             if GetCapture() == hwnd {
                 ReleaseCapture();
             }
+        } else if self.pending_translation.is_some()
+            || self.live_text.session().is_some_and(|s| s.show_translation)
+        {
+            self.exit_translation(hwnd);
         } else if !self.live_text.is_idle() {
             self.exit_live_text(hwnd);
         } else {
@@ -424,11 +646,28 @@ impl Overlay {
 
     fn notice_text(&self) -> Option<&str> {
         if self.live_text.is_loading() {
+            return Some(if self.pending_translate_after_ocr {
+                match self.loading_tick % 4 {
+                    0 => "正在识别并准备翻译",
+                    1 => "正在识别并准备翻译.",
+                    2 => "正在识别并准备翻译..",
+                    _ => "正在识别并准备翻译...",
+                }
+            } else {
+                match self.loading_tick % 4 {
+                    0 => "正在识别文字",
+                    1 => "正在识别文字.",
+                    2 => "正在识别文字..",
+                    _ => "正在识别文字...",
+                }
+            });
+        }
+        if self.pending_translation.is_some() {
             return Some(match self.loading_tick % 4 {
-                0 => "正在识别文字",
-                1 => "正在识别文字.",
-                2 => "正在识别文字..",
-                _ => "正在识别文字...",
+                0 => "正在翻译",
+                1 => "正在翻译.",
+                2 => "正在翻译..",
+                _ => "正在翻译...",
             });
         }
         self.notice.as_ref().map(|(text, _)| text.as_str())
@@ -450,7 +689,7 @@ impl Overlay {
         let w = (measure.right + self.u(28)).min(m.w).max(self.u(120));
         let h = self.u(32);
         let x = (a.x + (a.w - w) / 2).clamp(m.x, (m.x + m.w - w).max(m.x));
-        let y = if self.live_text.is_loading() {
+        let y = if self.live_text.is_loading() || self.pending_translation.is_some() {
             (a.y + (a.h - h) / 2).clamp(m.y, (m.y + m.h - h).max(m.y))
         } else {
             (a.y + self.u(12)).clamp(m.y, (m.y + m.h - h).max(m.y))
@@ -464,7 +703,21 @@ impl Overlay {
         };
         let pill = self.notice_rect(a, text);
         self.frame.card(pill, pill.h / 2);
-        label(dc, pill, text, INK);
+        let wide_text = wide(text);
+        let mut rect = RECT {
+            left: pill.x + self.u(10),
+            top: pill.y,
+            right: pill.x + pill.w - self.u(10),
+            bottom: pill.y + pill.h,
+        };
+        SetTextColor(dc, INK);
+        DrawTextW(
+            dc,
+            wide_text.as_ptr(),
+            (wide_text.len() - 1) as i32,
+            &mut rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
     }
 
     unsafe fn show_notice(&mut self, hwnd: HWND, text: impl Into<String>, duration_ms: Option<u32>) {
@@ -498,7 +751,10 @@ impl Overlay {
     unsafe fn exit_live_text(&mut self, hwnd: HWND) {
         KillTimer(hwnd, OCR_ANIM_TIMER);
         self.ocr_session = self.ocr_session.wrapping_add(1);
+        self.cancel_translation();
         self.pending_ocr = None;
+        self.pending_translate_after_ocr = false;
+        self.translation_error = None;
         self.live_text = LiveTextState::Idle;
         self.loading_tick = 0;
         if self.notice.as_ref().is_some_and(|(_, deadline)| deadline.is_none()) {
@@ -584,6 +840,8 @@ impl Overlay {
             return;
         }
         KillTimer(hwnd, OCR_ANIM_TIMER);
+        let auto_translate = self.pending_translate_after_ocr;
+        self.pending_translate_after_ocr = false;
         let Some(sel) = self.selection else {
             self.live_text = LiveTextState::Idle;
             return;
@@ -591,6 +849,8 @@ impl Overlay {
         match reply {
             Ok(output) => {
                 match LiveTextSession::new(
+                    session,
+                    revision,
                     sel,
                     output,
                     Arc::unwrap_or_clone(pending.png),
@@ -600,6 +860,10 @@ impl Overlay {
                     Ok(sess) => {
                         let degraded = sess.geometry_degraded;
                         self.live_text = LiveTextState::Ready(Box::new(sess));
+                        if auto_translate {
+                            self.start_translation(hwnd);
+                            return;
+                        }
                         if degraded {
                             self.show_notice(
                                 hwnd,
@@ -657,6 +921,13 @@ impl Overlay {
         let dc = self.frame.dc;
         BitBlt(dc, 0, 0, self.frame.w, self.frame.h, self.shade.dc, 0, 0, SRCCOPY);
         if let Some(a) = self.selection.or(self.hover) {
+            let card_on_top = self
+                .live_text
+                .session()
+                .is_some_and(|session| session.card_area().is_some());
+            if card_on_top {
+                selection::draw(self, a);
+            }
             if let LiveTextState::Ready(session) = &self.live_text {
                 session.paint_into(
                     &self.frame,
@@ -670,7 +941,9 @@ impl Overlay {
             } else {
                 self.compose(a);
             }
-            selection::draw(self, a);
+            if !card_on_top {
+                selection::draw(self, a);
+            }
             let m = self.monitor;
             let badge = Area {
                 x: a.x.clamp(m.x, (m.x + m.w - self.u(126)).max(m.x)),
@@ -715,14 +988,16 @@ impl Overlay {
             h: (r.bottom - r.top).max(0),
         };
         let fast_live = if let LiveTextState::Ready(session) = &self.live_text {
-            let inside = clip.w > 0 && clip.h > 0
-                && clip.intersect(session.selection) == Some(clip);
+            let active = session.active_area();
+            let inside = clip.w > 0 && clip.h > 0 && clip.intersect(active) == Some(clip);
             if inside {
                 session.paint_into(&self.frame, clip);
                 // 若局部脏矩形触及选区边缘或手柄，补画边框保证不撕裂。
-                let inner = mica::inset(session.selection, self.u(9));
-                if inner.w <= 0 || inner.h <= 0 || clip.intersect(inner) != Some(clip) {
-                    selection::draw(self, session.selection);
+                if session.card_area().is_none() {
+                    let inner = mica::inset(session.selection, self.u(9));
+                    if inner.w <= 0 || inner.h <= 0 || clip.intersect(inner) != Some(clip) {
+                        selection::draw(self, session.selection);
+                    }
                 }
                 if let Some(text) = self.notice_text() {
                     let pill = live_text::expand_shadow(
@@ -824,6 +1099,8 @@ pub(super) enum CaptureAction {
     Save,
     Ocr,
     Translate,
+    Layer(DisplayLayer),
+    ExpandTwoColumn,
     CopyAll,
     EditAll,
     ExitLiveText,
@@ -994,7 +1271,11 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
         live_text: LiveTextState::Idle,
         ocr_session: 0,
         selection_revision: 0,
+        translation_request: 0,
         pending_ocr: None,
+        pending_translation: None,
+        pending_translate_after_ocr: false,
+        translation_error: None,
         notice: None,
         loading_tick: 0,
         current_cursor: null_mut(),
@@ -1027,6 +1308,10 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
             ui.handle_ocr_done(hwnd);
             continue;
         }
+        if msg.hwnd == hwnd && msg.message == TRANSLATE_DONE {
+            ui.handle_translate_done(hwnd);
+            continue;
+        }
         if msg.hwnd == hwnd && msg.message == WM_TIMER {
             match msg.wParam {
                 COPY_TIMER => {
@@ -1055,7 +1340,7 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                     continue;
                 }
                 OCR_ANIM_TIMER => {
-                    if ui.live_text.is_loading() {
+                    if ui.live_text.is_loading() || ui.pending_translation.is_some() {
                         if let Some(a) = ui.selection {
                             if let Some(old) = ui.notice_text() {
                                 ui.invalidate_area(
@@ -1174,14 +1459,17 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                             Button::CopyAll => action = Some(CaptureAction::CopyAll),
                             Button::EditAll => action = Some(CaptureAction::EditAll),
                             Button::Translate => action = Some(CaptureAction::Translate),
+                            Button::Layer(layer) => action = Some(CaptureAction::Layer(layer)),
+                            Button::ExpandTwoColumn => action = Some(CaptureAction::ExpandTwoColumn),
                             Button::ExitLiveText => action = Some(CaptureAction::ExitLiveText),
+                            Button::Close => action = Some(CaptureAction::Close),
                             _ => {}
                         }
                     } else if let (Some(a), Some(h)) = (ui.selection, handle) {
                         ui.exit_live_text(hwnd);
                         ui.adjustment = Some((a, p, Some(h)));
                         SetCapture(hwnd);
-                    } else if ui.live_text.session().is_some_and(|session| session.selection.contains(p)) {
+                    } else if ui.live_text.session().is_some_and(|session| session.active_area().contains(p)) {
                         let damage = if let Some(session) = ui.live_text.session_mut() {
                             if let Some(line_idx) = session.hit_line(p) {
                                 let pos = live_text::TextPos {
@@ -1238,6 +1526,8 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                         Button::Record => action = Some(CaptureAction::Record),
                         Button::Ocr => action = Some(CaptureAction::Ocr),
                         Button::Translate => action = Some(CaptureAction::Translate),
+                        Button::Layer(layer) => action = Some(CaptureAction::Layer(layer)),
+                        Button::ExpandTwoColumn => action = Some(CaptureAction::ExpandTwoColumn),
                         Button::CopyAll => action = Some(CaptureAction::CopyAll),
                         Button::EditAll => action = Some(CaptureAction::EditAll),
                         Button::ExitLiveText => action = Some(CaptureAction::ExitLiveText),
@@ -1385,6 +1675,20 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                     continue;
                 }
             }
+            WM_MOUSEWHEEL => {
+                if let Some(session) = ui.live_text.session_mut() {
+                    let delta = (msg.wParam >> 16) as i16 as i32;
+                    if delta != 0 {
+                        let steps = -(delta / 120 * 3);
+                        let steps = if steps == 0 { -delta.signum() } else { steps };
+                        if let Ok(true) = session.scroll_view(steps) {
+                            let area = session.active_area();
+                            ui.invalidate_area(hwnd, live_text::expand_shadow(area, ui.u(10)));
+                        }
+                    }
+                }
+                continue;
+            }
             WM_RBUTTONDOWN => {
                 if ui.back(hwnd) {
                     continue;
@@ -1479,13 +1783,67 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                     break;
                 }
                 CaptureAction::Ocr => {
+                    ui.pending_translate_after_ocr = false;
                     ui.start_live_ocr(hwnd, a);
                     Ok(false)
                 }
-                CaptureAction::Translate => ui.open_translate_window(x, y, a),
+                CaptureAction::Translate => {
+                    if let Some(session) = ui.live_text.session() {
+                        if session.has_translation() {
+                            if session.display_layer != DisplayLayer::Translation {
+                                let monitor = ui.monitor;
+                                let scale = ui.scale;
+                                let session = ui.live_text.session_mut().unwrap();
+                                session.set_layer(DisplayLayer::Translation, monitor, scale)?;
+                                let button = ui
+                                    .selection
+                                    .filter(|_| !ui.dragging)
+                                    .and_then(|sel| ui.hit(sel, ui.pointer));
+                                let handle = ui
+                                    .selection
+                                    .filter(|_| !ui.dragging && button.is_none() && !ui.picking)
+                                    .and_then(|sel| Handle::hit(sel, ui.pointer, ui.scale));
+                                let cursor = ui.cursor_at(ui.pointer, button, handle);
+                                ui.set_cursor(hwnd, cursor);
+                                ui.invalidate_all(hwnd);
+                            }
+                        } else if ui.pending_translation.is_none() {
+                            ui.start_translation(hwnd);
+                        }
+                    } else if ui.live_text.is_loading() {
+                        ui.pending_translate_after_ocr = true;
+                        ui.invalidate_all(hwnd);
+                    } else {
+                        ui.pending_translate_after_ocr = true;
+                        ui.start_live_ocr(hwnd, a);
+                    }
+                    Ok(false)
+                }
+                CaptureAction::Layer(layer) => {
+                    let monitor = ui.monitor;
+                    let scale = ui.scale;
+                    if let Some(session) = ui.live_text.session_mut() {
+                        if session.has_translation() && session.display_layer != layer {
+                            session.set_layer(layer, monitor, scale)?;
+                            let button = ui
+                                .selection
+                                .filter(|_| !ui.dragging)
+                                .and_then(|sel| ui.hit(sel, ui.pointer));
+                            let handle = ui
+                                .selection
+                                .filter(|_| !ui.dragging && button.is_none() && !ui.picking)
+                                .and_then(|sel| Handle::hit(sel, ui.pointer, ui.scale));
+                            let cursor = ui.cursor_at(ui.pointer, button, handle);
+                            ui.set_cursor(hwnd, cursor);
+                            ui.invalidate_all(hwnd);
+                        }
+                    }
+                    Ok(false)
+                }
+                CaptureAction::ExpandTwoColumn => ui.open_translate_window(x, y, a),
                 CaptureAction::CopyAll => {
-                    if let Some(full) = ui.live_text.session().map(|s| &s.full_text) {
-                        let payload = wide(&full.replace("\r\n", "\n").replace('\n', "\r\n"));
+                    if let Some(text) = ui.live_text.session().map(LiveTextSession::layer_text) {
+                        let payload = wide(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
                         begin_copy(hwnd, || copy_text(&payload)).map(|reply| {
                             copying = Some(PendingCopy::Text(reply, "已复制全文"));
                             false
@@ -1514,7 +1872,13 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                     Ok(true)
                 }
                 CaptureAction::ExitLiveText => {
-                    ui.exit_live_text(hwnd);
+                    if ui.pending_translation.is_some()
+                        || ui.live_text.session().is_some_and(|s| s.show_translation)
+                    {
+                        ui.exit_translation(hwnd);
+                    } else {
+                        ui.exit_live_text(hwnd);
+                    }
                     Ok(false)
                 }
                 CaptureAction::Record => {
@@ -1547,6 +1911,8 @@ pub(crate) unsafe fn run_with(mode: Mode, initial: Option<Area>) -> Result<Captu
                     if matches!(
                         action,
                         CaptureAction::Ocr
+                            | CaptureAction::Translate
+                            | CaptureAction::Layer(_)
                             | CaptureAction::CopyAll
                             | CaptureAction::ExitLiveText
                     ) {

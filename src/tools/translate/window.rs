@@ -373,7 +373,7 @@ mod win {
         tools::{
             clipboard::monitor::{poll_copy, CopyReply},
             ocr::{copy_selection::CopyState, output::OcrError, preview::Preview, EngineUse, OcrReply, PendingOcr},
-            translate::{self, Cancel},
+            translate::{self, Cancel, PendingTranslation},
         },
         ui::{
             controls::*,
@@ -442,6 +442,20 @@ mod win {
     enum JobReceiver {
         Worker(mpsc::Receiver<JobMessage>),
         LiveOcr(PendingOcr),
+        LiveTranslation(mpsc::Receiver<translate::Result<translate::Output>>),
+    }
+
+    pub(crate) enum InitialState {
+        Ready {
+            translated_lines: Vec<String>,
+            engine: String,
+        },
+        Pending(PendingTranslation),
+        Error {
+            message: String,
+            engine: String,
+        },
+        SourceOnly,
     }
 
     struct ActiveJob {
@@ -831,6 +845,15 @@ mod win {
                         Err(mpsc::TryRecvError::Disconnected) => Err("识字任务已意外结束。".into()),
                     };
                     JobMessage::OcrDone { request_id, result }
+                }
+                // 直接接管原地翻译通道，避免重复请求翻译接口。
+                JobReceiver::LiveTranslation(rx) => {
+                    let result = match rx.try_recv() {
+                        Ok(result) => result,
+                        Err(mpsc::TryRecvError::Empty) => return,
+                        Err(mpsc::TryRecvError::Disconnected) => Err("翻译任务已意外结束。".into()),
+                    };
+                    JobMessage::TranslationDone { request_id, result }
                 }
             }
         };
@@ -2045,11 +2068,12 @@ mod win {
         Ok((hwnd, raw))
     }
 
-    /// 复用原地识字结果打开两栏翻译窗口（不重复运行 OCR）。
-    pub(crate) unsafe fn open_text(
+    /// 复用原地识字/翻译状态打开两栏翻译窗口（不重复运行 OCR，已有译文或进行中任务不重复请求翻译）。
+    pub(crate) unsafe fn open_state(
         monitor: HMONITOR,
         png: &[u8],
         source_lines: Vec<String>,
+        initial: InitialState,
     ) -> Result<()> {
         let preview = if png.is_empty() {
             None
@@ -2058,7 +2082,46 @@ mod win {
         };
         let source_text = source_lines.join("\n");
         let (hwnd, raw) = create_window(monitor, preview, source_text)?;
-        translate_recognized(hwnd, &*raw, source_lines);
+        let cell = &*raw;
+        match initial {
+            InitialState::Ready {
+                translated_lines,
+                engine,
+            } => {
+                let translated = translated_lines.join("\n");
+                {
+                    let mut v = cell.borrow_mut();
+                    v.phase = Phase::Ready;
+                    v.translated_text = translated.clone();
+                    v.error_text.clear();
+                    v.engine_text = engine;
+                }
+                write_control_text(hwnd, ID_RIGHT_EDIT, &translated);
+                update_layout_and_visibility(hwnd, cell);
+            }
+            InitialState::Pending(pending) => {
+                {
+                    let mut v = cell.borrow_mut();
+                    let request_id = v.begin_job(Phase::Translating, pending.engine);
+                    v.job = Some(ActiveJob {
+                        request_id,
+                        cancel: pending.cancel,
+                        rx: JobReceiver::LiveTranslation(pending.rx),
+                    });
+                }
+                if SetTimer(hwnd, POLL_TIMER, 50, None) == 0 {
+                    start_error(hwnd, cell, "翻译中".into(), "无法启动翻译轮询计时器。".into());
+                } else {
+                    update_layout_and_visibility(hwnd, cell);
+                }
+            }
+            InitialState::Error { message, engine } => {
+                start_error(hwnd, cell, engine, message);
+            }
+            InitialState::SourceOnly => {
+                translate_recognized(hwnd, cell, source_lines);
+            }
+        }
         Ok(())
     }
 
@@ -2111,7 +2174,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub(crate) use win::{busy, close_all, handle_message, open_image, open_pending_ocr, open_text};
+pub(crate) use win::{busy, close_all, handle_message, open_image, open_pending_ocr, open_state, InitialState};
 
 #[cfg(test)]
 mod tests {

@@ -17,13 +17,20 @@ pub(crate) mod window;
 #[cfg(windows)]
 pub(crate) use package::{download, import, remove, status};
 #[cfg(windows)]
-pub(crate) use window::{busy, close_all, handle_message, open_image, open_pending_ocr, open_text};
+pub(crate) use window::{busy, close_all, handle_message, open_image, open_pending_ocr, open_state, InitialState};
 
 type Result<T> = std::result::Result<T, String>;
 
 #[cfg(windows)]
 pub(crate) struct Output {
     pub lines: Vec<String>,
+    pub engine: String,
+}
+
+#[cfg(windows)]
+pub(crate) struct PendingTranslation {
+    pub cancel: Cancel,
+    pub rx: std::sync::mpsc::Receiver<Result<Output>>,
     pub engine: String,
 }
 
